@@ -98,6 +98,7 @@ sdist.include = [
     "src/hvloop/**/*.pxi",      # Cython includes
     "src/hvloop/**/*.h",        # C shims (hvloop_shim.h)
     "vendor/libhv/**",          # libhv source code (git submodule)
+    "tests/LICENSE-uvloop",     # license for adapted upstream tests
     "tests/**/*.py",            # test suite
     "tests/certs/**",           # committed TLS test certificates
 

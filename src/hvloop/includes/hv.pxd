@@ -94,6 +94,7 @@ cdef extern from "hv/hloop.h" nogil:
     void hio_setcb_write  (hio_t* io, hwrite_cb   write_cb)
     void hio_setcb_close  (hio_t* io, hclose_cb   close_cb)
 
+    void   hio_set_readbuf(hio_t* io, void* buf, size_t len)
     void   hio_set_max_write_bufsize(hio_t* io, uint32_t size)
     size_t hio_write_bufsize(hio_t* io)
     void   hio_set_connect_timeout(hio_t* io, int timeout_ms)

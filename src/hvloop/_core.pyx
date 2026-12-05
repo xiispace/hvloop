@@ -6,10 +6,9 @@
 #
 # Design highlights (see plan section 4):
 #   * We do NOT use hloop_run. run_forever() drives the loop itself: each turn
-#     it runs a snapshot of the _ready deque, then calls hloop_process_events
-#     with timeout 0 (ready non-empty) or a large cap (idle). hloop_process_events
-#     internally clamps the poll to the nearest htimer, so timers need no manual
-#     timeout math.
+#     it runs a snapshot of the _ready deque. With registered I/O or timers,
+#     it polls after every batch. With ready work alone it polls periodically
+#     to drain the wakeup fd. Idle polls block until I/O or the next timer.
 #   * Before entering the loop we force-create the wakeup eventfd via
 #     hloop_wakeup(); otherwise libhv would sleep in an un-wakeable hv_msleep
 #     when nios == 0, and call_soon_threadsafe could not interrupt it.
@@ -36,6 +35,9 @@ cimport cython
 from libc.math cimport ceil as libc_ceil
 from libc.stdint cimport uint32_t
 from libc.string cimport memset, memcpy
+from cpython.contextvars cimport (PyContext_CheckExact, PyContext_CopyCurrent,
+                                  PyContext_Enter, PyContext_Exit)
+from cpython.bytearray cimport PyByteArray_AS_STRING
 from cpython.ref cimport Py_INCREF, Py_DECREF
 from cpython.buffer cimport (PyObject_GetBuffer, PyBuffer_Release,
                              PyBUF_WRITABLE)
@@ -64,6 +66,8 @@ cdef object aio_isfuture = asyncio.isfuture
 cdef object aio_iscoroutine = asyncio.iscoroutine
 cdef object aio_set_running_loop = asyncio._set_running_loop
 cdef object col_deque = collections.deque
+cdef object deque_append = collections.deque.append
+cdef object deque_popleft = collections.deque.popleft
 
 # A "very large" poll cap (ms). hloop_process_events clamps this to the next
 # htimer anyway, so when there are timers we still wake on time; when there are
@@ -94,6 +98,26 @@ cdef bint _IS_WINDOWS = sys.platform == 'win32'
 # ===========================================================================
 # Handles
 # ===========================================================================
+cdef inline void _invoke_callback(object context, object callback, tuple args) except *:
+    # Avoid constructing (callback, *args) for Context.run on every dispatch.
+    if not PyContext_CheckExact(context):
+        if args:
+            context.run(callback, *args)
+        else:
+            context.run(callback)
+        return
+    PyContext_Enter(context)
+    try:
+        if not args:
+            callback()
+        elif len(args) == 1:
+            callback(args[0])
+        else:
+            callback(*args)
+    finally:
+        PyContext_Exit(context)
+
+
 @cython.no_gc_clear
 cdef class _Callback:
     """Callback state shared by ready, repeating, and timer handles."""
@@ -106,14 +130,15 @@ cdef class _Callback:
         bint _repeat           # persistent handle: _run keeps callback/args
         object __weakref__
 
-    cdef void _init_callback(self, object callback, tuple args, Loop loop, object context):
+    cdef inline void _init_callback(self, object callback, tuple args,
+                                    Loop loop, object context) except *:
         self._callback = callback
         self._args = args
         self._loop = loop
         self._cancelled = False
         self._repeat = False
         if context is None:
-            context = copy_context()
+            context = PyContext_CopyCurrent()
         self._context = context
 
     def cancel(self):
@@ -125,7 +150,7 @@ cdef class _Callback:
     def cancelled(self):
         return self._cancelled
 
-    cdef _run(self):
+    cdef inline void _run(self) except *:
         if self._cancelled:
             return
         cdef object cb = self._callback
@@ -141,10 +166,7 @@ cdef class _Callback:
             self._callback = None
             self._args = None
         try:
-            if args is not None:
-                self._context.run(cb, *args)
-            else:
-                self._context.run(cb)
+            _invoke_callback(self._context, cb, args)
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException as exc:
@@ -160,7 +182,7 @@ cdef class _Callback:
 cdef class Handle(_Callback):
     """A callback scheduled via call_soon or call_soon_threadsafe."""
 
-    def __cinit__(self, object callback, tuple args, Loop loop, object context):
+    def __init__(self, object callback, tuple args, Loop loop, object context):
         self._init_callback(callback, args, loop, context)
 
     def __repr__(self):
@@ -170,6 +192,14 @@ cdef class Handle(_Callback):
         if self._callback is not None:
             info.append(_format_callback(self._callback, self._args))
         return '<' + ' '.join(info) + '>'
+
+
+cdef inline Handle _new_handle(object callback, tuple args, Loop loop, object context):
+    # Allocate directly so scheduling does not pack and parse constructor
+    # arguments a second time after call_soon has already collected them.
+    cdef Handle handle = Handle.__new__(Handle)
+    handle._init_callback(callback, args, loop, context)
+    return handle
 
 
 cdef inline uint32_t _timeout_ms(double delay) noexcept:
@@ -230,7 +260,7 @@ cdef class TimerHandle(_Callback):
             # libhv's htimer_add rejects a 0ms timeout. Per the plan, a
             # non-positive delay schedules on the next loop turn via the ready
             # queue while still returning a cancellable TimerHandle.
-            loop._ready.append(self)
+            deque_append(loop._ready, self)
             return
 
         self._timer = hv.htimer_add(loop.hvloop, _on_timer, delay_ms, 1)
@@ -284,6 +314,7 @@ cdef class Loop:
 
     cdef:
         hv.hloop_t* hvloop
+        bytearray _tcp_readbuf      # shared by TCP transports, allocated on first use
         object _ready              # collections.deque[Handle]
         set _timer_handles         # live TimerHandles backed by an htimer_t
         set _hio_objs              # live hio wrappers (TCPTransport/_TCPListener/_FDWatcher)
@@ -345,7 +376,7 @@ cdef class Loop:
             self.get_debug())
 
     # ----- internal helpers ----------------------------------------------
-    cdef inline _check_closed(self):
+    cdef inline void _check_closed(self) except *:
         if self._closed:
             raise RuntimeError('Event loop is closed')
 
@@ -370,7 +401,7 @@ cdef class Loop:
         cdef Py_ssize_t i
         cdef _Callback item
         for i in range(ntodo):
-            item = ready.popleft()
+            item = deque_popleft(ready)
             item._run()
 
     # ----- lifecycle ------------------------------------------------------
@@ -379,6 +410,7 @@ cdef class Loop:
         self._check_running()
 
         cdef int timeout_ms
+        cdef unsigned int ready_turns = 0
         old_agen_hooks = sys.get_asyncgen_hooks()
         self._set_coroutine_origin_tracking(self._debug)
         try:
@@ -407,10 +439,18 @@ cdef class Loop:
                 self._run_ready()
                 if self._stopping:
                     break
-                if len(self._ready):
+                if self._ready:
+                    # With only the internal wakeup fd, threads post directly
+                    # to the ready deque. Bound the burst so native wakeups
+                    # are drained and other threads regularly get the GIL.
+                    if (ready_turns < 32 and not self._hio_objs and
+                            not self._timer_handles):
+                        ready_turns += 1
+                        continue
                     timeout_ms = 0
                 else:
                     timeout_ms = _MAX_BLOCK_MS
+                ready_turns = 0
                 with nogil:
                     hv.hloop_process_events(self.hvloop, timeout_ms)
                 # A timer callback running inside the poll above may have raised
@@ -550,6 +590,7 @@ cdef class Loop:
         if self.hvloop is not NULL:
             hv.hloop_free(&self.hvloop)
             self.hvloop = NULL
+        self._tcp_readbuf = None
 
     def __enter__(self):
         return self
@@ -574,18 +615,17 @@ cdef class Loop:
             self._check_thread()
         return self._call_soon(callback, args, context)
 
-    cdef Handle _call_soon(self, object callback, tuple args, object context):
-        cdef Handle handle = Handle(callback, args, self, context)
-        self._ready.append(handle)
+    cdef inline Handle _call_soon(self, object callback, tuple args, object context):
+        cdef Handle handle = _new_handle(callback, args, self, context)
+        deque_append(self._ready, handle)
         return handle
 
     def call_soon_threadsafe(self, callback, *args, context=None):
         self._check_closed()
         if self._debug:
             self._check_callback(callback, 'call_soon_threadsafe')
-        cdef Handle handle = Handle(callback, args, self, context)
-        # deque.append is atomic under the GIL; safe from any thread.
-        self._ready.append(handle)
+        # deque.append in _call_soon is atomic under the GIL.
+        cdef Handle handle = self._call_soon(callback, args, context)
         # Interrupt the loop's poll (plan section 4.4).
         if self.hvloop is not NULL:
             self._post_wakeup()
@@ -676,7 +716,21 @@ cdef class Loop:
 
     async def getaddrinfo(self, host, port, *, family=0, type=0, proto=0,
                           flags=0):
+        self._check_closed()
         getaddr_func = socket_module.getaddrinfo
+        # Let the OS format numeric results (including IPv6 scope IDs).
+        # AI_NUMERICHOST forbids a DNS lookup; an integer port needs no
+        # service lookup. Hostnames and other flag combinations keep the
+        # executor path and its platform-specific result/error semantics.
+        if (not self._executor_shutdown_called and isinstance(host, str) and host and
+                (host[0].isdigit() or ':' in host) and
+                isinstance(port, int) and 0 <= port <= 65535 and
+                flags in (0, socket_module.AI_PASSIVE)):
+            try:
+                return getaddr_func(host, port, family, type, proto,
+                                    flags | socket_module.AI_NUMERICHOST)
+            except socket_module.gaierror:
+                pass
         return await self.run_in_executor(
             None, getaddr_func, host, port, family, type, proto, flags)
 
@@ -981,7 +1035,7 @@ cdef class Loop:
         # Installs (or refreshes) the wakeup fd; RuntimeError when not on the
         # main thread.
         self._ensure_signal_wakeup()
-        handle = Handle(callback, args, self, None)
+        handle = _new_handle(callback, args, self, None)
         handle._repeat = True   # one Handle runs once per signal delivery
         self._signal_handlers[sig] = handle
         try:
@@ -1124,7 +1178,7 @@ cdef class Loop:
         else:
             # The Handle is persistent (_repeat): _run_ready executes it
             # without consuming callback/args (plan section 9).
-            self._ready.append(handle)
+            deque_append(self._ready, handle)
 
     # ----- TCP: create_connection / create_server (plan sections 6 & 7) ----
     cdef TCPTransport _tcp_wrap_fd(self, int fd):
@@ -1679,13 +1733,11 @@ cdef object _format_callback(object cb, object args):
 # ---------------------------------------------------------------------------
 # Imports / fallbacks resolved at import time (kept out of hot paths).
 # ---------------------------------------------------------------------------
-import contextvars as _contextvars
 import weakref as _weakref_module
 from asyncio import format_helpers as _format_helpers
 from asyncio import coroutines as _aio_coroutines
 from asyncio import constants as _aio_constants
 
-cdef object copy_context = _contextvars.copy_context
 cdef object _weakset = _weakref_module.WeakSet
 # Python 3.14 deprecated the public asyncio.coroutines.iscoroutinefunction
 # (a DeprecationWarning per call); the stdlib's own event loops use the
@@ -1898,11 +1950,13 @@ cdef void __tcp_write_cb(hv.hio_t* io, const void* buf,
 
 
 cdef void _tcp_dispatch_write(hv.hio_t* io):
-    # Installed on the first write that needs a drain notification. After
-    # that it stays registered so a reentrant resume_writing can write again.
+    # Only armed for backpressure or a deferred shutdown(SHUT_WR).
+    # Disarm before calling the protocol: resume_writing may write enough
+    # data to pause again and reinstall the notification.
     cdef void* ctx = hv.hio_context(io)
     cdef TCPTransport tr
     cdef size_t size
+    cdef bint resume
     if ctx is NULL:
         return
     tr = <TCPTransport>ctx
@@ -1910,10 +1964,14 @@ cdef void _tcp_dispatch_write(hv.hio_t* io):
         return
     try:
         size = hv.hio_write_bufsize(tr._hio)
-        if size == 0 and tr._eof_pending and not tr._eof_written:
+        if size == 0 and tr._eof_pending:
             tr._do_write_eof()
-        if tr._protocol_paused and size <= tr._low_water:
+        resume = tr._protocol_paused and size <= tr._low_water
+        if resume:
             tr._protocol_paused = False
+        if not tr._protocol_paused and not tr._eof_pending:
+            hv.hio_setcb_write(io, <hv.hwrite_cb>NULL)
+        if resume:
             tr._protocol.resume_writing()
     except (KeyboardInterrupt, SystemExit) as exc:
         _pump_base_exc(tr._loop, exc)
@@ -2385,6 +2443,13 @@ cdef class TCPTransport:
         self._high_water = _FLOW_CONTROL_HIGH_WATER
         self._low_water = _FLOW_CONTROL_HIGH_WATER // 4
         self._conn_lost = 0
+        # Reads are delivered synchronously and copied before Python can
+        # retain them. A single 64 KiB buffer avoids splitting larger reads
+        # at libhv's default 8 KiB boundary without per-connection storage.
+        if loop._tcp_readbuf is None:
+            loop._tcp_readbuf = bytearray(64 * 1024)
+        hv.hio_set_readbuf(io, PyByteArray_AS_STRING(loop._tcp_readbuf),
+                           len(loop._tcp_readbuf))
         hv.hio_set_context(io, <void*>self)
         hv.hio_setcb_read(io, __tcp_read_cb)
         hv.hio_setcb_close(io, __tcp_close_cb)
@@ -2565,7 +2630,8 @@ cdef class TCPTransport:
             # The connection broke; libhv has scheduled the close path, which
             # delivers connection_lost with hio_error.
             return
-        self._maybe_pause_protocol()
+        if <size_t>rc < <size_t>PyBytes_GET_SIZE(data):
+            self._maybe_pause_protocol()
 
     def writelines(self, list_of_data):
         self.write(b''.join(list_of_data))
@@ -2631,6 +2697,7 @@ cdef class TCPTransport:
             hv.hio_setcb_write(self._hio, __tcp_write_cb)
 
     cdef _do_write_eof(self):
+        self._eof_pending = False
         self._eof_written = True
         if self._hio is not NULL:
             hv.hvloop_shutdown_wr(hv.hio_fd(self._hio))
@@ -2875,7 +2942,7 @@ cdef class _FDWatcher:
             raise OSError(
                 'hio_add() failed for fd {} (events={})'.format(
                     self._fd, events))
-        handle = Handle(callback, args, self._loop, None)
+        handle = _new_handle(callback, args, self._loop, None)
         handle._repeat = True   # runs once per readiness event, not consumed
         if events == hv.HV_READ:
             old = self._reader

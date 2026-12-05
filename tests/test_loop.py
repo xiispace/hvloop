@@ -853,3 +853,42 @@ def test_call_later_huge_delay_clamps_and_cancels(loop):
     assert h.cancelled()
     # Cancel must be idempotent and not crash.
     h.cancel()
+
+
+def test_ready_chain_services_new_timer_before_next_batch(loop):
+    seen = []
+
+    def arm():
+        timer = loop.call_later(0.001, seen.append, "timer")
+        # The native timer and loop.time() can have different resolutions
+        # (notably on Windows 3.10). Let both reach the deadline in this batch.
+        while True:
+            time.sleep(0.002)
+            if loop.time() >= timer.when():
+                break
+        loop.call_soon(seen.append, "next batch")
+        loop.call_soon(loop.stop)
+
+    loop.call_soon(arm)
+    loop.run_forever()
+    assert seen == ["timer", "next batch"]
+
+
+def test_numeric_looking_hostname_uses_resolver_thread(loop, monkeypatch):
+    import socket
+
+    thread_id = threading.get_ident()
+    expected = socket.getaddrinfo("127.0.0.1", 80, type=socket.SOCK_STREAM)
+    native = socket.getaddrinfo
+
+    def resolver(host, port, family, kind, proto, flags):
+        if flags & socket.AI_NUMERICHOST:
+            return native(host, port, family, kind, proto, flags)
+        assert threading.get_ident() != thread_id
+        return expected
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolver)
+    result = loop.run_until_complete(
+        loop.getaddrinfo("3host.invalid", 80, type=socket.SOCK_STREAM)
+    )
+    assert result == expected

@@ -61,9 +61,10 @@ These were hard-won during development; violating them causes crashes, leaks,
 or busy-spins that tests may not immediately catch.
 
 1. **The loop is self-driven; we do NOT call `hloop_run`.** `run_forever()`
-   loops manually: run a snapshot of the `_ready` deque, then
-   `hloop_process_events(timeout)` with `timeout=0` when ready is non-empty
-   else a large cap. libhv clamps the poll to the nearest timer internally.
+   runs a snapshot of the `_ready` deque on each turn. With I/O or timers
+   registered, poll after every snapshot. With only ready callbacks, skip at
+   most 32 consecutive nonblocking polls. When the deque empties, block in
+   `hloop_process_events`, which clamps the timeout to the next timer.
 
 2. **libhv's loop status must be forced to RUNNING while we drive it.**
    `hloop_process_events` returns early (skipping pending-event dispatch) when
