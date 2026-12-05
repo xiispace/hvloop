@@ -1,6 +1,7 @@
 """Datagram endpoints using the loop's libhv readiness watchers."""
 
 import asyncio
+import errno
 import socket
 import warnings
 from asyncio.transports import _FlowControlMixin
@@ -170,7 +171,19 @@ class _DatagramTransport(_FlowControlMixin, asyncio.DatagramTransport):
         self._closing = False
         self._close_handle = None
         self._extra["socket"] = TransportSocket(sock)
-        self._extra["sockname"] = sock.getsockname()
+        try:
+            sockname = sock.getsockname()
+        except OSError as exc:
+            # Winsock reports WSAEINVAL for an unbound Internet socket.
+            if sock.family not in _INET_FAMILIES or (
+                exc.errno != errno.EINVAL and getattr(exc, "winerror", None) != 10022
+            ):
+                raise
+            sockname = None
+        if sock.family in _INET_FAMILIES and (sockname is None or sockname[1] == 0):
+            sock.bind(("", 0))
+            sockname = sock.getsockname()
+        self._extra["sockname"] = sockname
         try:
             peer = sock.getpeername()
         except OSError:

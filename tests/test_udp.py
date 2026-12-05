@@ -441,6 +441,26 @@ def test_loop_close_releases_owned_datagram_socket():
         transport.close()
 
 
+def test_datagram_endpoint_binds_supplied_unbound_socket():
+    async def exchange():
+        loop = asyncio.get_running_loop()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            transport, protocol = await loop.create_datagram_endpoint(
+                lambda: Recorder(loop), sock=sock
+            )
+            try:
+                _, port = transport.get_extra_info("sockname")
+                assert port != 0
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+                    peer.sendto(b"ready", ("127.0.0.1", port))
+                    assert (await protocol.received.get())[0] == b"ready"
+            finally:
+                transport.close()
+                await protocol.closed
+
+    hvloop.run(asyncio.wait_for(exchange(), 5))
+
+
 def test_datagram_endpoint_cancel_during_connection_made():
     async def create():
         loop = asyncio.get_running_loop()
