@@ -859,8 +859,13 @@ def test_ready_chain_services_new_timer_before_next_batch(loop):
     seen = []
 
     def arm():
-        loop.call_later(0.001, seen.append, "timer")
-        time.sleep(0.01)  # the timer is due by the time the ready batch ends
+        timer = loop.call_later(0.001, seen.append, "timer")
+        # The native timer and loop.time() can have different resolutions
+        # (notably on Windows 3.10). Let both reach the deadline in this batch.
+        while True:
+            time.sleep(0.002)
+            if loop.time() >= timer.when():
+                break
         loop.call_soon(seen.append, "next batch")
         loop.call_soon(loop.stop)
 
