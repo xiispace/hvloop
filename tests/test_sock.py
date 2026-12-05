@@ -11,6 +11,7 @@ same loop or carry a user add_reader/add_writer registration in the same
 direction.
 """
 
+import array
 import asyncio
 import socket
 import ssl
@@ -50,31 +51,27 @@ def test_sock_recv_sendall_roundtrip(loop):
         b.close()
 
 
-def test_sock_sendall_large_payload(loop):
-    # Big enough to overflow the kernel socket buffer -> forces the
-    # add_writer retry path inside sock_sendall.
-    payload = b"\xcd" * (4 * 1024 * 1024)
+@pytest.mark.parametrize("format", ["B", "H", "I", "d"])
+@pytest.mark.parametrize("count", [3, 256 * 1024])
+def test_sock_sendall_preserves_bytes(loop, format, count):
+    # Small buffers exercise immediate completion. Large buffers with a
+    # small send queue exercise byte offsets across multiple writable events.
+    payload = memoryview(array.array(format, [1, 2, 3]) * count)
     a, b = _nonblocking_socketpair()
 
-    async def main():
-        async def drain():
-            got = bytearray()
-            while len(got) < len(payload):
-                chunk = await loop.sock_recv(b, 256 * 1024)
-                assert chunk, "peer closed early"
-                got.extend(chunk)
-            return bytes(got)
+    async def roundtrip():
+        a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
+        task = loop.create_task(loop.sock_sendall(a, payload))
+        got = bytearray()
+        while len(got) < payload.nbytes:
+            chunk = await loop.sock_recv(b, 256 * 1024)
+            assert chunk
+            got.extend(chunk)
+        await task
+        assert got == payload.tobytes()
 
-        send_task = loop.create_task(loop.sock_sendall(a, payload))
-        got = await asyncio.wait_for(drain(), 60)
-        await asyncio.wait_for(send_task, 10)
-        assert got == payload
-
-    try:
-        loop.run_until_complete(asyncio.wait_for(main(), 90))
-    finally:
-        a.close()
-        b.close()
+    with a, b:
+        loop.run_until_complete(asyncio.wait_for(roundtrip(), 30))
 
 
 def test_sock_recv_into(loop):

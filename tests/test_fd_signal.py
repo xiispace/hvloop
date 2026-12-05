@@ -15,6 +15,7 @@ import socket
 import sys
 import threading
 import time
+from itertools import product
 
 import pytest
 
@@ -189,23 +190,28 @@ def test_reader_callback_gets_args_and_repeats(loop):
 # ---------------------------------------------------------------------------
 # remove_reader / remove_writer semantics
 # ---------------------------------------------------------------------------
-def test_remove_reader_writer_return_values(loop):
+@pytest.mark.parametrize(
+    "trace", list(product(("add_reader", "add_writer", "remove_reader", "remove_writer"), repeat=3))
+)
+def test_watcher_slots_follow_registration_trace(loop, trace):
+    active = set()
     a, b = _nonblocking_socketpair()
-    try:
-        # Nothing registered yet.
-        assert loop.remove_reader(b) is False
-        assert loop.remove_writer(b) is False
-
-        loop.add_reader(b, lambda: None)
-        assert loop.remove_reader(b) is True
-        assert loop.remove_reader(b) is False  # already removed
-
-        loop.add_writer(b, lambda: None)
-        assert loop.remove_writer(b) is True
-        assert loop.remove_writer(b) is False
-    finally:
-        a.close()
-        b.close()
+    with a, b:
+        for operation in trace:
+            action, slot = operation.split("_")
+            if action == "add":
+                getattr(loop, operation)(b, lambda: None)
+                active.add(slot)
+            else:
+                assert getattr(loop, operation)(b) == (slot in active)
+                active.discard(slot)
+        for slot in ("reader", "writer"):
+            assert getattr(loop, "remove_" + slot)(b) == (slot in active)
+        b.getsockname()
+        for sender, recipient in ((a, b), (b, a)):
+            recipient.settimeout(2)
+            sender.sendall(b"x")
+            assert recipient.recv(1) == b"x"
 
 
 def test_fd_accepts_fileobj_and_int(loop):
@@ -246,27 +252,6 @@ def test_same_fd_reader_and_writer_independent_remove(loop):
         assert loop.remove_reader(b) is True
         assert loop.remove_reader(b) is False
         assert loop.remove_writer(b) is False
-    finally:
-        a.close()
-        b.close()
-
-
-def test_fd_still_usable_after_remove(loop):
-    a, b = _nonblocking_socketpair()
-    try:
-        loop.add_reader(b, lambda: None)
-        loop.add_writer(b, lambda: None)
-        assert loop.remove_reader(b) is True
-        assert loop.remove_writer(b) is True
-
-        # The fd is caller-owned: it must still be open and fully usable.
-        b.getsockname()  # portable "still open" check (os.fstat fails on Windows sockets)
-        a.send(b'alive')
-        time.sleep(0.05)
-        assert b.recv(100) == b'alive'
-        b.send(b'back')
-        time.sleep(0.05)
-        assert a.recv(100) == b'back'
     finally:
         a.close()
         b.close()

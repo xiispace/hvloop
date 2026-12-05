@@ -13,6 +13,7 @@ import importlib.util
 import sys
 import threading
 import time
+from itertools import permutations, product
 
 import pytest
 
@@ -232,20 +233,27 @@ def test_call_soon_threadsafe_wakeup_latency(loop):
     assert latency["value"] < 0.05, latency["value"]
 
 
-def test_call_soon_threadsafe_multiple(loop):
+@pytest.mark.parametrize("cancelled", list(product((False, True), repeat=3)))
+def test_threadsafe_fifo_after_cancellation(loop, cancelled):
+    # One producer queues a batch while the loop is running. The loop waits
+    # for the producer so cancellation precedes the next ready snapshot.
     received = []
 
-    def worker():
-        time.sleep(0.02)
-        for i in range(10):
-            loop.call_soon_threadsafe(received.append, i)
+    def producer():
+        for value, cancel in enumerate(cancelled):
+            handle = loop.call_soon_threadsafe(received.append, value)
+            if cancel:
+                handle.cancel()
         loop.call_soon_threadsafe(loop.stop)
 
-    t = threading.Thread(target=worker)
-    t.start()
+    def start_batch():
+        thread = threading.Thread(target=producer)
+        thread.start()
+        thread.join()
+
+    loop.call_soon(start_batch)
     loop.run_forever()
-    t.join()
-    assert received == list(range(10))
+    assert received == [i for i, cancel in enumerate(cancelled) if not cancel]
 
 
 def test_stop_from_another_thread(loop):
@@ -307,16 +315,18 @@ def test_run_forever_while_running_raises(loop):
 # ---------------------------------------------------------------------------
 # Exception handler
 # ---------------------------------------------------------------------------
-def test_default_exception_handler_get_set(loop):
-    assert loop.get_exception_handler() is None
-
-    def handler(lp, ctx):
+def test_exception_handler_last_assignment_wins(loop):
+    def first(lp, ctx):
         pass
 
-    loop.set_exception_handler(handler)
-    assert loop.get_exception_handler() is handler
-    loop.set_exception_handler(None)
+    def second(lp, ctx):
+        pass
+
     assert loop.get_exception_handler() is None
+    for trace in product((first, second, None), repeat=3):
+        for handler in trace:
+            loop.set_exception_handler(handler)
+            assert loop.get_exception_handler() is handler
 
 
 def test_set_exception_handler_validates(loop):
@@ -418,25 +428,28 @@ def test_create_task_and_name(loop):
     assert loop.run_until_complete(driver()) == "ok"
 
 
-@pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason="loop.create_task(context=...) was added to asyncio in 3.11",
-)
-def test_create_task_with_context(loop):
+@pytest.mark.parametrize("value", [None, 0, "ctxval"])
+def test_create_task_with_context(loop, value):
     import contextvars
 
     var = contextvars.ContextVar("var", default="default")
+    ctx = contextvars.copy_context()
+    ctx.run(var.set, value)
 
-    async def coro():
+    async def read():
         return var.get()
 
-    async def driver():
-        ctx = contextvars.copy_context()
-        ctx.run(var.set, "ctxval")
-        task = loop.create_task(coro(), context=ctx)
-        return await task
-
-    assert loop.run_until_complete(driver()) == "ctxval"
+    coro = read()
+    if sys.version_info < (3, 11):
+        try:
+            with pytest.raises(TypeError):
+                loop.create_task(coro, context=ctx)
+        finally:
+            coro.close()
+    else:
+        task = loop.create_task(coro, context=ctx)
+        assert loop.run_until_complete(task) == value
+    assert var.get() == "default"
 
 
 def test_task_factory_get_set(loop):
@@ -586,17 +599,21 @@ def test_shutdown_default_executor(loop):
 # ---------------------------------------------------------------------------
 # Regression: close() teardown of un-fired htimers (M1 acceptance fix #1)
 # ---------------------------------------------------------------------------
-def test_cancel_after_close_does_not_crash():
-    # Before the fix, close() freed the htimer_t via hloop_free without clearing
-    # our TimerHandle; a subsequent handle.cancel() then called htimer_del on
-    # freed memory (use-after-free). Now close() nulls the handle's timer first.
-    lp = hvloop.new_event_loop()
-    h = lp.call_later(100, lambda: None)
-    lp.close()
-    # These must be safe no-ops, not a crash.
-    h.cancel()
-    h.cancel()
-    assert h.cancelled()
+@pytest.mark.parametrize("delay", [0, 1, (2**32 - 1) / 1000, 1e9])
+@pytest.mark.parametrize(
+    "steps", sorted(set(permutations(("cancel", "cancel", "close"))))
+)
+def test_timer_cancellation_and_close_commute(loop, delay, steps):
+    fired = []
+    handle = loop.call_later(delay, fired.append, True)
+    for step in steps:
+        if step == "close":
+            loop.close()
+        else:
+            handle.cancel()
+    assert handle.cancelled()
+    assert loop.is_closed()
+    assert not fired
 
 
 def test_unfired_timers_collected_after_close():
@@ -638,51 +655,30 @@ def test_close_does_not_leak_callback_objects():
 # Regression: KeyboardInterrupt / SystemExit from a timer callback must
 # propagate out of run_forever()/run_until_complete() (M1 acceptance fix #2)
 # ---------------------------------------------------------------------------
-def test_timer_callback_keyboardinterrupt_propagates(loop, capfd):
-    def boom():
-        raise KeyboardInterrupt
+@pytest.mark.parametrize("error", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("delay", [0.0, 0.001])
+@pytest.mark.parametrize("use_future", [False, True])
+def test_interrupt_escapes_and_loop_restarts(loop, capfd, error, delay, use_future):
+    exc = error(7)
 
-    loop.call_later(0.01, boom)
-    # A long sleep so the loop would otherwise stay parked in poll.
-    fut = loop.create_future()
-    loop.call_later(5.0, fut.cancel)
+    def interrupt():
+        raise exc
 
-    with pytest.raises(KeyboardInterrupt):
-        loop.run_forever()
-
-    # No "Exception ignored in: ... _on_timer" stderr noise.
-    err = capfd.readouterr().err
-    assert "Exception ignored" not in err, err
-
-
-def test_timer_callback_systemexit_propagates(loop, capfd):
-    def boom():
-        raise SystemExit(7)
-
-    loop.call_later(0.01, boom)
-    loop.call_later(5.0, loop.stop)
-
-    with pytest.raises(SystemExit) as ei:
-        loop.run_forever()
-    assert ei.value.code == 7
-
-    err = capfd.readouterr().err
-    assert "Exception ignored" not in err, err
-
-
-def test_timer_callback_ki_propagates_via_run_until_complete(loop, capfd):
-    async def main():
-        loop.call_later(0.01, _raise_ki)
-        await asyncio.sleep(10)
-
-    def _raise_ki():
-        raise KeyboardInterrupt
-
-    with pytest.raises(KeyboardInterrupt):
-        loop.run_until_complete(main())
-
-    err = capfd.readouterr().err
-    assert "Exception ignored" not in err, err
+    future = loop.create_future()
+    guard = loop.call_later(3, loop.stop)
+    try:
+        loop.call_later(delay, interrupt)
+        with pytest.raises(error) as caught:
+            if use_future:
+                loop.run_until_complete(future)
+            else:
+                loop.run_forever()
+        assert caught.value is exc
+        assert "Exception ignored" not in capfd.readouterr().err
+        loop.call_later(0.001, future.set_result, 42)
+        assert loop.run_until_complete(future) == 42
+    finally:
+        guard.cancel()
 
 
 def test_timer_callback_plain_exception_still_goes_to_handler(loop):
@@ -701,42 +697,33 @@ def test_timer_callback_plain_exception_still_goes_to_handler(loop):
 # Regression: timer precision rounds UP, never fires before `when`
 # (M1 acceptance fix #3)
 # ---------------------------------------------------------------------------
-def test_timer_never_fires_before_when(loop):
-    # 10.4ms with nearest-rounding used to truncate to 10ms and could fire
-    # ~0.4ms early. ceil() must guarantee the callback runs at or after `when`.
-    results = []
-    when = loop.time() + 0.0104
+@pytest.mark.parametrize("schedule", ["call_at", "call_later"])
+def test_positive_timers_fire_once_after_their_deadline(loop, schedule):
+    # Exercise fractional milliseconds and both sides of libhv's 100 ms
+    # coalescing boundary. All timers share one run so this costs ~1.1 s.
+    delays = [0.00001, 0.0104, 0.0107, 0.9999, 1.0, 1.0001, 1.0999, 1.1]
+    observed = []
 
-    def cb():
-        results.append(loop.time())
-        loop.stop()
+    def record(index):
+        observed.append((index, loop.time()))
+        if len(observed) == len(delays):
+            loop.stop()
 
-    loop.call_at(when, cb)
-    loop.run_forever()
-    assert len(results) == 1
-    assert results[0] >= when, (results[0], when, results[0] - when)
-
-
-def test_timer_precision_repeated_no_early_fire():
-    # Run several fresh loops to shake out rounding-direction regressions.
-    for _ in range(30):
-        lp = hvloop.new_event_loop()
-        try:
-            when = lp.time() + 0.0107
-            got = {}
-
-            def cb():
-                got["t"] = lp.time()
-                lp.stop()
-
-            lp.call_at(when, cb)
-            lp.run_forever()
-            assert got["t"] >= when, (got["t"], when)
-        finally:
-            lp.close()
+    deadlines = []
+    for index, delay in enumerate(delays):
+        value = loop.time() + delay if schedule == "call_at" else delay
+        handle = getattr(loop, schedule)(value, record, index)
+        deadlines.append(handle.when())
+    guard = loop.call_later(5, loop.stop)
+    try:
+        loop.run_forever()
+    finally:
+        guard.cancel()
+    assert sorted(i for i, _ in observed) == list(range(len(delays)))
+    for i, fired in observed:
+        assert fired >= deadlines[i], (delays[i], fired - deadlines[i])
 
 
-# ---------------------------------------------------------------------------
 # Regression: time() after close() does not jump back to 0.0 (fix #4)
 # ---------------------------------------------------------------------------
 def test_time_after_close_does_not_regress():

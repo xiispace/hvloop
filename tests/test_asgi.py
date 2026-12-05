@@ -477,22 +477,14 @@ def _run_uvicorn_in_thread_and_probe(loop_setting):
         assert not thread.is_alive(), "uvicorn thread did not exit"
 
 
-def test_uvicorn_run_with_hvloop_factory_string():
-    """loop="hvloop:new_event_loop" makes uvicorn itself build an hvloop loop
-    (the recommended wiring; zero glue, no policy involved)."""
-    loop_class = _run_uvicorn_in_thread_and_probe("hvloop:new_event_loop")
-    assert loop_class == "hvloop.Loop", loop_class
-
-
-def test_uvicorn_run_with_policy_and_loop_none():
-    """loop="none" + hvloop.install(): uvicorn uses no explicit factory, so
-    its runner falls back to asyncio.new_event_loop(), which consults the
-    policy hvloop.install() set."""
+@pytest.mark.parametrize("setting", ["hvloop:new_event_loop", "none"])
+def test_uvicorn_builds_hvloop_for_documented_wirings(setting):
     import hvloop
 
-    hvloop.install()
+    if setting == "none":
+        hvloop.install()
     try:
-        loop_class = _run_uvicorn_in_thread_and_probe("none")
+        assert _run_uvicorn_in_thread_and_probe(setting) == "hvloop.Loop"
     finally:
-        hvloop.uninstall()   # restore the default policy for other tests
-    assert loop_class == "hvloop.Loop", loop_class
+        if setting == "none":
+            hvloop.uninstall()

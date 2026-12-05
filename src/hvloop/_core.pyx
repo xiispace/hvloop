@@ -29,13 +29,13 @@ import signal as signal_module
 import socket as socket_module
 import sys
 import threading
+from time import monotonic
 import traceback
 
 cimport cython
 from libc.math cimport ceil as libc_ceil
-from libc.stdint cimport uint32_t, uint64_t
+from libc.stdint cimport uint32_t
 from libc.string cimport memset, memcpy
-from cpython.object cimport PyObject
 from cpython.ref cimport Py_INCREF, Py_DECREF
 from cpython.buffer cimport (PyObject_GetBuffer, PyBuffer_Release,
                              PyBUF_WRITABLE)
@@ -95,12 +95,8 @@ cdef bint _IS_WINDOWS = sys.platform == 'win32'
 # Handles
 # ===========================================================================
 @cython.no_gc_clear
-cdef class Handle:
-    """A callback scheduled via call_soon / call_soon_threadsafe.
-
-    Mirrors asyncio.Handle's public surface closely enough for asyncio's
-    internals (e.g. Task step scheduling) to use it.
-    """
+cdef class _Callback:
+    """Callback state shared by ready, repeating, and timer handles."""
     cdef:
         object _callback
         tuple _args
@@ -110,7 +106,7 @@ cdef class Handle:
         bint _repeat           # persistent handle: _run keeps callback/args
         object __weakref__
 
-    def __cinit__(self, object callback, tuple args, Loop loop, object context):
+    cdef void _init_callback(self, object callback, tuple args, Loop loop, object context):
         self._callback = callback
         self._args = args
         self._loop = loop
@@ -128,14 +124,6 @@ cdef class Handle:
 
     def cancelled(self):
         return self._cancelled
-
-    def __repr__(self):
-        info = ['Handle']
-        if self._cancelled:
-            info.append('cancelled')
-        if self._callback is not None:
-            info.append(_format_callback(self._callback, self._args))
-        return '<' + ' '.join(info) + '>'
 
     cdef _run(self):
         if self._cancelled:
@@ -168,6 +156,28 @@ cdef class Handle:
             })
 
 
+@cython.no_gc_clear
+cdef class Handle(_Callback):
+    """A callback scheduled via call_soon or call_soon_threadsafe."""
+
+    def __cinit__(self, object callback, tuple args, Loop loop, object context):
+        self._init_callback(callback, args, loop, context)
+
+    def __repr__(self):
+        info = ['Handle']
+        if self._cancelled:
+            info.append('cancelled')
+        if self._callback is not None:
+            info.append(_format_callback(self._callback, self._args))
+        return '<' + ' '.join(info) + '>'
+
+
+cdef inline uint32_t _timeout_ms(double delay) noexcept:
+    # libhv takes a uint32 millisecond interval. Long waits are rearmed
+    # against the original deadline on delivery.
+    return <uint32_t>min(libc_ceil(delay * 1000.0), <double>0xfffffffe)
+
+
 cdef void _on_timer(hv.htimer_t* timer) noexcept nogil:
     # libhv invokes this from hloop_process_events with the GIL released.
     with gil:
@@ -182,60 +192,40 @@ cdef inline void _timer_dispatch(hv.htimer_t* timer):
         return
     handle = <TimerHandle>udata
     loop = handle._loop
-    # repeat=1 timers are auto-destroyed by libhv AFTER this callback returns
-    # (hloop_process_pendings frees events flagged destroy). So from our side
-    # the htimer_t* is no longer valid once we return: mark it gone now.
-    handle._timer = NULL
-    # Drop from the loop's live-timer set: this path is mutually exclusive with
-    # cancel() (which removes there) and close() (which never runs while we are
-    # mid-poll), so the registration DECREF below happens exactly once.
-    loop._timer_handles.discard(handle)
+    # libhv can round second-scale timers down to a 100 ms boundary.
+    # Reuse the same registration on early delivery, including when the
+    # requested deadline exceeds the native uint32 interval.
+    cdef double remaining
     try:
-        try:
-            handle._run()
-        except BaseException as exc:
-            # uvloop-style pending-exception pump: a KeyboardInterrupt /
-            # SystemExit raised by the callback would otherwise be swallowed by
-            # the ``noexcept`` _on_timer frame ("Exception ignored ..."). Stash
-            # it on the loop and stop the poll; run_forever re-raises it after
-            # hloop_process_events returns, so it propagates out of
-            # run_forever()/run_until_complete() per the asyncio contract.
-            # (Plain Exceptions are already routed to call_exception_handler by
-            # handle._run(); only KI/SE re-raise out of _run.)
-            loop._pending_exc = exc
-            if loop.hvloop is not NULL:
-                hv.hloop_stop(loop.hvloop)
-    finally:
-        # Release the registration reference taken in __cinit__.
+        remaining = handle._when - loop.time()
+        if handle._timer is NULL:  # a custom clock may have cancelled it
+            return
+        if remaining > 0:
+            hv.htimer_reset(timer, _timeout_ms(remaining))
+            return
+        handle._timer = NULL
+        handle._run()
+    except BaseException as exc:
+        _pump_base_exc(loop, exc)
+    # On expiry libhv frees the timer after this callback. An early reset
+    # returns above and retains the original registration reference.
+    handle._timer = NULL
+    if handle in loop._timer_handles:
+        loop._timer_handles.remove(handle)
         Py_DECREF(handle)
 
 
 @cython.no_gc_clear
 @cython.freelist(64)
-cdef class TimerHandle:
+cdef class TimerHandle(_Callback):
     """A callback scheduled via call_later / call_at, backed by an htimer_t."""
-    cdef:
-        object _callback
-        tuple _args
-        Loop _loop
-        object _context
-        bint _cancelled
-        hv.htimer_t* _timer
-        double _when
-        object __weakref__
+    cdef hv.htimer_t* _timer
+    cdef double _when
 
     def __cinit__(self, Loop loop, object callback, tuple args,
                   uint32_t delay_ms, double when, object context):
-        self._loop = loop
-        self._callback = callback
-        self._args = args
-        self._cancelled = False
+        self._init_callback(callback, args, loop, context)
         self._when = when
-        self._timer = NULL
-        if context is None:
-            context = copy_context()
-        self._context = context
-
         if delay_ms == 0:
             # libhv's htimer_add rejects a 0ms timeout. Per the plan, a
             # non-positive delay schedules on the next loop turn via the ready
@@ -255,11 +245,6 @@ cdef class TimerHandle:
         Py_INCREF(self)
         loop._timer_handles.add(self)
 
-    def __dealloc__(self):
-        # If we still own a live timer here something leaked a reference; the
-        # registration INCREF should have prevented dealloc while _timer != NULL.
-        pass
-
     def cancel(self):
         if self._cancelled:
             return
@@ -277,9 +262,6 @@ cdef class TimerHandle:
             self._loop._timer_handles.discard(self)
             Py_DECREF(self)
 
-    def cancelled(self):
-        return self._cancelled
-
     def when(self):
         return self._when
 
@@ -291,30 +273,6 @@ cdef class TimerHandle:
             info.append(_format_callback(self._callback, self._args))
         info.append('when={!r}'.format(self._when))
         return '<' + ' '.join(info) + '>'
-
-    cdef _run(self):
-        if self._cancelled:
-            return
-        cdef object cb = self._callback
-        cdef tuple args = self._args
-        self._callback = None
-        self._args = None
-        if cb is None:
-            return
-        try:
-            if args is not None:
-                self._context.run(cb, *args)
-            else:
-                self._context.run(cb)
-        except (KeyboardInterrupt, SystemExit):
-            raise
-        except BaseException as exc:
-            cb_repr = _format_callback(cb, args)
-            self._loop.call_exception_handler({
-                'message': 'Exception in callback {}'.format(cb_repr),
-                'exception': exc,
-                'handle': self,
-            })
 
 
 # ===========================================================================
@@ -410,13 +368,10 @@ cdef class Loop:
         cdef object ready = self._ready
         cdef Py_ssize_t ntodo = len(ready)
         cdef Py_ssize_t i
-        cdef object item
+        cdef _Callback item
         for i in range(ntodo):
             item = ready.popleft()
-            if type(item) is Handle:
-                (<Handle>item)._run()
-            else:
-                (<TimerHandle>item)._run()
+            item._run()
 
     # ----- lifecycle ------------------------------------------------------
     def run_forever(self):
@@ -524,8 +479,7 @@ cdef class Loop:
         # Snapshot the clock so time() keeps returning a sane monotonic value
         # after close instead of jumping back to 0.0 (see time()).
         if self.hvloop is not NULL:
-            hv.hloop_update_time(self.hvloop)
-            self._last_time = hv.hloop_now_us(self.hvloop) / 1e6
+            self._last_time = monotonic()
         self._ready.clear()
         # Tear down every still-registered htimer's TimerHandle BEFORE
         # hloop_free. libhv frees the htimer_t* structs in hloop_free without
@@ -610,8 +564,7 @@ cdef class Loop:
             # captured at close() rather than jumping back to 0.0, so time()
             # never appears to run backwards across close.
             return self._last_time
-        hv.hloop_update_time(self.hvloop)
-        return hv.hloop_now_us(self.hvloop) / 1e6
+        return monotonic()
 
     # ----- scheduling -----------------------------------------------------
     def call_soon(self, callback, *args, context=None):
@@ -660,33 +613,9 @@ cdef class Loop:
 
     cdef object _call_at(self, double when, double delay,
                          object callback, tuple args, object context):
-        cdef uint32_t delay_ms
-        cdef double delay_ms_d
-        if delay <= 0:
-            # Non-positive delay: run on the next loop turn. TimerHandle handles
-            # delay_ms == 0 by enqueueing itself on the ready queue (libhv's
-            # htimer_add rejects 0ms anyway), while still returning a
-            # cancellable TimerHandle per the asyncio contract.
-            delay_ms = 0
-        else:
-            # Round UP (ceil), not nearest: asyncio forbids running a callback
-            # before its ``when``. Nearest rounding (e.g. 10.4ms -> 10ms) could
-            # fire ~0.4ms early; ceil guarantees the htimer fires at or after
-            # ``when``. The precision tests assert actual run time >= when.
-            delay_ms_d = libc_ceil(delay * 1000.0)
-            # Clamp before the uint32_t cast: a huge delay (e.g. 1e9 s) overflows
-            # uint32 and the C cast is undefined behaviour. libhv's htimer caps
-            # out around 0xffffffff ms (~49.7 days), which is far longer than any
-            # real timeout, so clamping to 0xfffffffe is harmless.
-            if delay_ms_d >= <double>0xfffffffe:
-                delay_ms = <uint32_t>0xfffffffe
-            else:
-                delay_ms = <uint32_t>delay_ms_d
-            if delay_ms == 0:
-                # ceil() of a tiny-but-positive delay can still be 0 only if
-                # delay*1000 == 0 exactly, which delay > 0 already excludes;
-                # guard anyway so a positive delay never degrades to "next turn".
-                delay_ms = 1
+        if delay != delay:
+            raise ValueError('timer delay must not be NaN')
+        cdef uint32_t delay_ms = _timeout_ms(delay) if delay > 0 else 0
         return TimerHandle(self, callback, args, delay_ms, when, context)
 
     def create_future(self):
@@ -775,53 +704,31 @@ cdef class Loop:
 
     async def sock_recv(self, sock, n):
         """Receive up to ``n`` bytes from ``sock`` (a non-blocking socket)."""
-        _check_ssl_socket(sock)
-        if self._debug and sock.gettimeout() != 0:
-            raise ValueError('the socket must be non-blocking')
-        try:
-            return sock.recv(n)
-        except (BlockingIOError, InterruptedError):
-            pass
-        fut = self.create_future()
-        fd = sock.fileno()
-        self.add_reader(fd, self._sock_recv_cb, fut, sock, n)
-        fut.add_done_callback(lambda f: self.remove_reader(fd))
-        return await fut
-
-    def _sock_recv_cb(self, fut, sock, n):
-        if fut.done():
-            return
-        try:
-            data = sock.recv(n)
-        except (BlockingIOError, InterruptedError):
-            return      # spurious readiness; wait for the next event
-        except (SystemExit, KeyboardInterrupt):
-            raise
-        except BaseException as exc:
-            fut.set_exception(exc)
-        else:
-            fut.set_result(data)
+        return await self._sock_read(sock, sock.recv, n)
 
     async def sock_recv_into(self, sock, buf):
         """Receive into ``buf``; returns the number of bytes received."""
+        return await self._sock_read(sock, sock.recv_into, buf)
+
+    async def _sock_read(self, sock, read, arg):
         _check_ssl_socket(sock)
         if self._debug and sock.gettimeout() != 0:
             raise ValueError('the socket must be non-blocking')
         try:
-            return sock.recv_into(buf)
+            return read(arg)
         except (BlockingIOError, InterruptedError):
             pass
         fut = self.create_future()
         fd = sock.fileno()
-        self.add_reader(fd, self._sock_recv_into_cb, fut, sock, buf)
+        self.add_reader(fd, self._sock_read_cb, fut, read, arg)
         fut.add_done_callback(lambda f: self.remove_reader(fd))
         return await fut
 
-    def _sock_recv_into_cb(self, fut, sock, buf):
+    def _sock_read_cb(self, fut, read, arg):
         if fut.done():
             return
         try:
-            nbytes = sock.recv_into(buf)
+            result = read(arg)
         except (BlockingIOError, InterruptedError):
             return
         except (SystemExit, KeyboardInterrupt):
@@ -829,7 +736,7 @@ cdef class Loop:
         except BaseException as exc:
             fut.set_exception(exc)
         else:
-            fut.set_result(nbytes)
+            fut.set_result(result)
 
     async def sock_sendall(self, sock, data):
         """Send ``data`` to ``sock``, retrying until everything is sent."""
@@ -840,15 +747,17 @@ cdef class Loop:
             n = sock.send(data)
         except (BlockingIOError, InterruptedError):
             n = 0
-        if n == len(data):
-            # Common case: everything went out in one non-blocking send.
+        if isinstance(data, (bytes, bytearray)) and n == len(data):
+            return
+        # send() counts bytes even when a buffer has multi-byte elements.
+        view = memoryview(data).cast('B')
+        if n == len(view):
             return
         fut = self.create_future()
         fd = sock.fileno()
         # pos is a 1-element list so the writer callback can advance it.
         pos = [n]
-        self.add_writer(fd, self._sock_sendall_cb, fut, sock,
-                        memoryview(data), pos)
+        self.add_writer(fd, self._sock_sendall_cb, fut, sock, view, pos)
         fut.add_done_callback(lambda f: self.remove_writer(fd))
         return await fut
 
@@ -1989,12 +1898,8 @@ cdef void __tcp_write_cb(hv.hio_t* io, const void* buf,
 
 
 cdef void _tcp_dispatch_write(hv.hio_t* io):
-    # Fires on every (partial) write completion: drive write_eof completion
-    # and the low-water resume_writing side of the flow control protocol.
-    # NOTE: also fires synchronously from inside hio_write's direct-write
-    # path; in that case _protocol_paused is necessarily False (a paused
-    # transport always has a non-empty libhv write queue, which disables the
-    # direct-write path), so resume_writing never re-enters protocol.write().
+    # Installed on the first write that needs a drain notification. After
+    # that it stays registered so a reentrant resume_writing can write again.
     cdef void* ctx = hv.hio_context(io)
     cdef TCPTransport tr
     cdef size_t size
@@ -2482,7 +2387,6 @@ cdef class TCPTransport:
         self._conn_lost = 0
         hv.hio_set_context(io, <void*>self)
         hv.hio_setcb_read(io, __tcp_read_cb)
-        hv.hio_setcb_write(io, __tcp_write_cb)
         hv.hio_setcb_close(io, __tcp_close_cb)
         # Flow control is the protocol's job (pause_writing); never let libhv
         # kill the connection on its internal 16MiB write-buffer cap.
@@ -2672,6 +2576,7 @@ cdef class TCPTransport:
         if hv.hio_write_bufsize(self._hio) <= self._high_water:
             return
         self._protocol_paused = True
+        hv.hio_setcb_write(self._hio, __tcp_write_cb)
         try:
             self._protocol.pause_writing()
         except (KeyboardInterrupt, SystemExit):
@@ -2722,6 +2627,8 @@ cdef class TCPTransport:
         self._eof_pending = True
         if hv.hio_write_bufsize(self._hio) == 0:
             self._do_write_eof()
+        else:
+            hv.hio_setcb_write(self._hio, __tcp_write_cb)
 
     cdef _do_write_eof(self):
         self._eof_written = True

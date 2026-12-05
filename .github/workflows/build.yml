@@ -51,6 +51,12 @@ jobs:
       - name: Run full test suite
         run: python -m pytest tests/ -v
 
+      - name: Check native address decoding and event-loop invariants
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.14'
+        run: |
+          python -m pip install z3-solver
+          bash verification/check.sh
+
   # --------------------------------------------------------------------------
   # Wheels: cibuildwheel matrix (tech design section 11).
   #   CPython 3.10-3.14 x manylinux2014 x86_64/aarch64 + musllinux x86_64

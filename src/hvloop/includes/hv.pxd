@@ -11,14 +11,13 @@
 # Functions that may block (``hloop_process_events``) are declared ``nogil``
 # so they can be called inside a ``with nogil:`` block.
 
-from libc.stdint cimport uint32_t, uint64_t
+from libc.stdint cimport uint32_t
 
 
 cdef extern from "hv/hloop.h" nogil:
     # ----- opaque / event types -------------------------------------------
     ctypedef struct hloop_t
     ctypedef struct htimer_t
-    ctypedef struct hidle_t
     ctypedef struct hio_t
 
     # Opaque view of the C ``struct sockaddr`` (full definition comes from the
@@ -26,19 +25,7 @@ cdef extern from "hv/hloop.h" nogil:
     cdef struct sockaddr:
         pass
 
-    ctypedef enum hevent_type_e:
-        HEVENT_TYPE_NONE    = 0
-        HEVENT_TYPE_IO      = 0x00000001
-        HEVENT_TYPE_TIMEOUT = 0x00000010
-        HEVENT_TYPE_PERIOD  = 0x00000020
-        HEVENT_TYPE_TIMER   = 0x00000030
-        HEVENT_TYPE_IDLE    = 0x00000100
-        HEVENT_TYPE_SIGNAL  = 0x00000200
-        HEVENT_TYPE_CUSTOM  = 0x00000400
-
-    ctypedef void (*hevent_cb)  (hevent_t* ev) noexcept nogil
     ctypedef void (*htimer_cb)  (htimer_t* timer) noexcept nogil
-    ctypedef void (*hidle_cb)   (hidle_t* idle) noexcept nogil
 
     # IO callbacks. libhv usually invokes these from hloop_process_events with
     # the GIL released, but a few fire synchronously from a Python-held-GIL
@@ -58,22 +45,12 @@ cdef extern from "hv/hloop.h" nogil:
     ctypedef void (*hclose_cb)  (hio_t* io) noexcept nogil
 
     # The public hevent_t struct. We only touch the fields we need; libhv lays
-    # the same header (HEVENT_FIELDS) at the start of htimer_t/hidle_t/hio_t,
-    # so casting those to hevent_t* to reach ``loop``/``userdata`` is valid.
+    # the same header (HEVENT_FIELDS) at the start of htimer_t/hio_t,
+    # so casting those to hevent_t* to reach ``userdata`` is valid.
     ctypedef struct hevent_t:
-        hloop_t*        loop
-        hevent_type_e   event_type
-        uint64_t        event_id
-        hevent_cb       cb
-        void*           userdata
-        void*           privdata
-        int             priority
+        void* userdata
 
     # ----- loop lifecycle -------------------------------------------------
-    int HLOOP_FLAG_RUN_ONCE
-    int HLOOP_FLAG_AUTO_FREE
-    int HLOOP_FLAG_QUIT_WHEN_NO_ACTIVE_EVENTS
-
     hloop_t* hloop_new(int flags)
     void     hloop_free(hloop_t** pp)
 
@@ -85,23 +62,11 @@ cdef extern from "hv/hloop.h" nogil:
     int hloop_stop(hloop_t* loop)
     int hloop_wakeup(hloop_t* loop)
 
-    # thread-safe; copies *ev into the loop's queue and writes the eventfd.
-    void hloop_post_event(hloop_t* loop, hevent_t* ev)
-
-    void     hloop_update_time(hloop_t* loop)
-    uint64_t hloop_now_us(hloop_t* loop)
-
-    uint32_t hloop_nios(hloop_t* loop)
-    uint32_t hloop_ntimers(hloop_t* loop)
-
     # ----- timers ---------------------------------------------------------
     htimer_t* htimer_add(hloop_t* loop, htimer_cb cb,
                          uint32_t timeout_ms, uint32_t repeat)
+    void htimer_reset(htimer_t* timer, uint32_t timeout_ms)
     void htimer_del(htimer_t* timer)
-
-    # ----- idle (unused in M1 but cheap to declare) -----------------------
-    hidle_t* hidle_add(hloop_t* loop, hidle_cb cb, uint32_t repeat)
-    void     hidle_del(hidle_t* idle)
 
     # ----- io (M2a: TCP transports / server) -------------------------------
     int HV_READ
@@ -111,21 +76,17 @@ cdef extern from "hv/hloop.h" nogil:
     hio_t* hio_get(hloop_t* loop, int fd)
     int    hio_add(hio_t* io, hio_cb cb, int events)
     int    hio_del(hio_t* io, int events)
-    void   hio_detach(hio_t* io)
 
     # Readiness bits (HV_READ/HV_WRITE) accumulated by the iowatcher for the
     # current dispatch; cleared via hvloop_io_clear_revents (M2b fd watching).
     int    hio_revents(hio_t* io)
 
-    uint32_t  hio_id(hio_t* io)
     int       hio_fd(hio_t* io)
     int       hio_error(hio_t* io)
     sockaddr* hio_localaddr(hio_t* io)
     sockaddr* hio_peeraddr(hio_t* io)
     void      hio_set_context(hio_t* io, void* ctx)
     void*     hio_context(hio_t* io)
-    bint      hio_is_opened(hio_t* io)
-    bint      hio_is_closed(hio_t* io)
 
     void hio_setcb_accept (hio_t* io, haccept_cb  accept_cb)
     void hio_setcb_connect(hio_t* io, hconnect_cb connect_cb)
@@ -140,7 +101,6 @@ cdef extern from "hv/hloop.h" nogil:
 
     int hio_accept (hio_t* io)
     int hio_connect(hio_t* io)
-    int hio_read   (hio_t* io)
     # These two are #define'd in hloop.h (hio_read / hio_del(io, HV_READ));
     # declaring them as functions lets the C preprocessor expand them.
     int hio_read_start(hio_t* io)
