@@ -16,7 +16,7 @@ Client and server share the machine, so treat the numbers as *relative*
 loop-vs-loop comparisons, not absolute capacity.
 
 Usage:
-    python benchmarks/bench_http.py [--concurrency 50] [--duration 5]
+    python benchmarks/bench_http.py [--concurrency 50] [--duration 5] [--repeat 5]
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ import argparse
 import asyncio
 import platform
 import socket
+import statistics
 import subprocess
 import sys
 import time
@@ -125,7 +126,9 @@ def bench_target(name: str, loop_spec: str, args) -> dict:
         _wait_listening(port, proc)
         # short warmup, then the measured window
         asyncio.run(_load(port, args.concurrency, 0.5))
+        started = time.perf_counter()
         n = asyncio.run(_load(port, args.concurrency, args.duration))
+        elapsed = time.perf_counter() - started
     finally:
         proc.terminate()
         try:
@@ -133,7 +136,7 @@ def bench_target(name: str, loop_spec: str, args) -> dict:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-    return {"name": name, "rps": n / args.duration}
+    return {"name": name, "rps": n / elapsed}
 
 
 def main():
@@ -143,7 +146,11 @@ def main():
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--concurrency", type=int, default=50)
     p.add_argument("--duration", type=float, default=5.0)
+    p.add_argument("--repeat", type=int, default=1,
+                   help="fresh servers per loop; reports median RPS")
     args = p.parse_args()
+    if min(args.repeat, args.concurrency, args.duration) <= 0:
+        p.error("repeat, concurrency and duration must be positive")
 
     if args.serve:
         serve(args.loop, args.port)
@@ -157,10 +164,17 @@ def main():
         print("uvloop not installed; skipping", file=sys.stderr)
 
     print(f"uvicorn hello-world (h11): {args.concurrency} keep-alive conns, "
-          f"{args.duration:.0f}s measured window")
+          f"{args.duration:g}s measured window, median of {args.repeat}")
     print(f"python {sys.version.split()[0]} on {platform.platform()}\n")
 
-    results = [bench_target(name, spec, args) for name, spec in targets]
+    samples = {name: [] for name, _ in targets}
+    for i in range(args.repeat):
+        # Rotate order so one backend does not always run on the warmest CPU.
+        offset = i % len(targets)
+        for name, spec in targets[offset:] + targets[:offset]:
+            samples[name].append(bench_target(name, spec, args)["rps"])
+    results = [{"name": name, "rps": statistics.median(rates)}
+               for name, rates in samples.items()]
     base = next(r for r in results if r["name"] == "asyncio")
 
     hdr = f"{'loop':<10}{'RPS':>12}{'vs asyncio':>12}"

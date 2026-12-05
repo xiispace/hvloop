@@ -165,6 +165,48 @@ implemented yet.
 
 ## Benchmarks
 
+### Linux scheduling, TCP and HTTP
+
+On an AMD EPYC 9V74 running Linux x86-64 and CPython 3.12.14, the following
+rates were measured against the uvloop 0.23.0 wheel. Both hvloop revisions
+were built with GCC in Release mode. The original baseline predates the timer
+and socket fixes in `5aec2fa`, which are included in the final build.
+
+| Workload | hvloop before (`8044766`) | hvloop after | uvloop | After / uvloop |
+|---|---:|---:|---:|---:|
+| Batched `call_soon`, callbacks/s | 4,295,618 | 6,852,381 | 6,187,315 | 1.11× |
+| `asyncio.sleep(0)`, yields/s | 1,398,716 | 2,384,557 | 1,310,745 | 1.82× |
+| TCP echo, 64 B, round trips/s | 162,840 | 190,765 | 173,633 | 1.10× |
+| TCP echo, 10 KiB, round trips/s | 84,946 | 131,053 | 122,789 | 1.07× |
+
+Each sample used a fresh loop on one pinned CPU. The runner warmed up each
+implementation, alternated their order, and reported median throughput over
+5 samples for the original baseline and 11 for the final comparison. Each TCP
+sample included connection setup and 100 round trips per connection across 100
+loopback clients. Repeating the same 11-sample comparison on CPython 3.14.10
+gave hvloop/uvloop ratios of 1.05× for callbacks, 1.79× for yields, 1.13×
+for 64 B echo and 1.06× for 10 KiB echo.
+
+For a separate application-level check on 3.12.14, uvicorn 0.55.0 with h11
+served 18,336 requests/s on hvloop and 17,283 on uvloop, using 50 keep-alive
+connections and the median of 6 runs on two CPUs. The hvloop median was 6.1% higher.
+
+Run these commands with hvloop, uvloop and uvicorn installed, choosing CPU
+indices available on the host. The comparison runner prints individual rates
+alongside the median.
+
+```sh
+taskset -c 1 python benchmarks/bench_compare.py --repeat 11
+taskset -c 1,2 python benchmarks/bench_http.py --duration 3 --repeat 6
+strace -c -e epoll_wait python benchmarks/bench_compare.py --case yield --loop hvloop --repeat 1
+```
+
+The last command covers 100,000 warmup yields and 100,000 measured yields.
+It counted 200,002 polls on the baseline and 6,060 after batching ready-only
+turns. A registered timer or I/O watcher still gets a poll after every batch.
+
+### Earlier macOS measurements
+
 Numbers from a single machine — treat them as loop-vs-loop comparisons,
 not absolute capacity. Environment: macOS 26.5 (arm64, Apple Silicon),
 CPython 3.14.0, hvloop 0.2.0, uvloop 0.22.1, uvicorn 0.49 (h11);

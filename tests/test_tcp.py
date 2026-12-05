@@ -411,7 +411,8 @@ def test_abort(loop):
 # ---------------------------------------------------------------------------
 # write_eof
 # ---------------------------------------------------------------------------
-def test_write_eof(loop):
+@pytest.mark.parametrize("high_water", [16384, 8 * 1024 * 1024])
+def test_write_eof(loop, high_water):
     async def main():
         server_protos = []
 
@@ -427,8 +428,14 @@ def test_write_eof(loop):
         tr, _ = await loop.create_connection(lambda: cp, "127.0.0.1", port)
         assert tr.can_write_eof() is True
 
+        # Force a queued tail and exercise EOF notification both with and
+        # without a paused protocol. The socket extra is a dup of the same fd.
+        tr.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
+        tr.set_write_buffer_limits(high=high_water)
         payload = b"w" * (2 * 1024 * 1024)
         tr.write(payload)
+        assert tr.get_write_buffer_size() > 0
+        assert cp.pauses == int(tr.get_write_buffer_size() > high_water)
         tr.write_eof()  # SHUT_WR once the libhv write buffer drains
         with pytest.raises(RuntimeError):
             tr.write(b"after eof")
