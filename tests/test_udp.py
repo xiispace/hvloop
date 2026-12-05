@@ -329,7 +329,7 @@ def test_datagram_broadcast_option(loop):
         )
         try:
             sock = transport.get_extra_info("socket")
-            assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST) == 1
+            assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST)
         finally:
             transport.close()
             await protocol.closed
