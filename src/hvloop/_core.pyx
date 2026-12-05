@@ -31,6 +31,11 @@ import threading
 from time import monotonic
 import traceback
 
+from ._udp import (
+    _REUSE_ADDRESS_UNSET,
+    create_datagram_endpoint as _create_datagram_endpoint,
+)
+
 cimport cython
 from libc.math cimport ceil as libc_ceil
 from libc.stdint cimport uint32_t
@@ -319,6 +324,7 @@ cdef class Loop:
         set _timer_handles         # live TimerHandles backed by an htimer_t
         set _hio_objs              # live hio wrappers (TCPTransport/_TCPListener/_FDWatcher)
         dict _fd_watchers          # {int fd: _FDWatcher} (add_reader/add_writer, M2b)
+        dict _datagram_transports  # {int fd: socket-owning datagram transport}
         dict _signal_handlers      # {int signum: Handle} (add_signal_handler, M2b)
         object _signal_ssock       # signal wakeup socketpair read end (loop-owned)
         object _signal_csock       # ... write end, installed via set_wakeup_fd
@@ -347,6 +353,7 @@ cdef class Loop:
         self._timer_handles = set()
         self._hio_objs = set()
         self._fd_watchers = {}
+        self._datagram_transports = {}
         self._signal_handlers = {}
         self._signal_ssock = None
         self._signal_csock = None
@@ -583,6 +590,9 @@ cdef class Loop:
                                    'during loop.close()',
                         'exception': teardown_exc,
                     })
+        # Raw watchers must be detached before closing their datagram sockets.
+        for transport in list(self._datagram_transports.values()):
+            transport._loop_close_teardown()
         if self._default_executor is not None:
             executor = self._default_executor
             self._default_executor = None
@@ -764,6 +774,45 @@ cdef class Loop:
         """Receive into ``buf``; returns the number of bytes received."""
         return await self._sock_read(sock, sock.recv_into, buf)
 
+    async def sock_recvfrom(self, sock, bufsize):
+        """Receive a datagram and its source address."""
+        return await self._sock_datagram_io(sock, sock.recvfrom, (bufsize,), hv.HV_READ)
+
+    async def sock_recvfrom_into(self, sock, buf, nbytes=0):
+        """Receive into a writable buffer and return the byte count and address."""
+        return await self._sock_datagram_io(
+            sock, sock.recvfrom_into, (buf, nbytes), hv.HV_READ,
+        )
+
+    async def sock_sendto(self, sock, data, address):
+        """Send one datagram and return the number of bytes sent."""
+        return await self._sock_datagram_io(
+            sock, sock.sendto, (data, address), hv.HV_WRITE,
+        )
+
+    async def _sock_datagram_io(self, sock, operation, args, int events):
+        self._check_closed()
+        _check_ssl_socket(sock)
+        if self._debug and sock.gettimeout() != 0:
+            raise ValueError('the socket must be non-blocking')
+        cdef int fd = sock.fileno()
+        self._check_datagram_socket(fd)
+        try:
+            return operation(*args)
+        except (BlockingIOError, InterruptedError):
+            pass
+
+        fut = self.create_future()
+        self._fd_watch_add(fd, events, self._sock_read_cb, (fut, operation, args))
+        cdef _FDWatcher watcher = self._fd_watchers[fd]
+        cdef Handle handle = watcher._reader if events == hv.HV_READ else watcher._writer
+        try:
+            return await fut
+        finally:
+            # Cancellation can race with another registration on the same fd.
+            if handle is (watcher._reader if events == hv.HV_READ else watcher._writer):
+                watcher._remove(events)
+
     async def _sock_read(self, sock, read, arg):
         _check_ssl_socket(sock)
         if self._debug and sock.gettimeout() != 0:
@@ -774,15 +823,15 @@ cdef class Loop:
             pass
         fut = self.create_future()
         fd = sock.fileno()
-        self.add_reader(fd, self._sock_read_cb, fut, read, arg)
+        self.add_reader(fd, self._sock_read_cb, fut, read, (arg,))
         fut.add_done_callback(lambda f: self.remove_reader(fd))
         return await fut
 
-    def _sock_read_cb(self, fut, read, arg):
+    def _sock_read_cb(self, fut, read, args):
         if fut.done():
             return
         try:
-            result = read(arg)
+            result = read(*args)
         except (BlockingIOError, InterruptedError):
             return
         except (SystemExit, KeyboardInterrupt):
@@ -952,7 +1001,9 @@ cdef class Loop:
         watched socket fds to non-blocking mode (hio_ready).
         """
         self._check_closed()
-        self._fd_watch_add(_fileobj_to_fd(fd), hv.HV_READ, callback, args)
+        fd = _fileobj_to_fd(fd)
+        self._check_datagram_socket(fd)
+        self._fd_watch_add(fd, hv.HV_READ, callback, args)
 
     def remove_reader(self, fd):
         """Stop watching ``fd`` for readability.
@@ -962,7 +1013,9 @@ cdef class Loop:
         """
         if self._closed:
             return False
-        return self._fd_watch_remove(_fileobj_to_fd(fd), hv.HV_READ)
+        fd = _fileobj_to_fd(fd)
+        self._check_datagram_socket(fd)
+        return self._fd_watch_remove(fd, hv.HV_READ)
 
     def add_writer(self, fd, callback, *args):
         """Start watching ``fd`` for writability.
@@ -973,7 +1026,9 @@ cdef class Loop:
         semantics). See add_reader() for fd ownership and constraints.
         """
         self._check_closed()
-        self._fd_watch_add(_fileobj_to_fd(fd), hv.HV_WRITE, callback, args)
+        fd = _fileobj_to_fd(fd)
+        self._check_datagram_socket(fd)
+        self._fd_watch_add(fd, hv.HV_WRITE, callback, args)
 
     def remove_writer(self, fd):
         """Stop watching ``fd`` for writability.
@@ -983,7 +1038,22 @@ cdef class Loop:
         """
         if self._closed:
             return False
-        return self._fd_watch_remove(_fileobj_to_fd(fd), hv.HV_WRITE)
+        fd = _fileobj_to_fd(fd)
+        self._check_datagram_socket(fd)
+        return self._fd_watch_remove(fd, hv.HV_WRITE)
+
+    cpdef _check_datagram_socket(self, int fd, bint check_watchers=False):
+        if fd in self._datagram_transports:
+            raise RuntimeError(f'File descriptor {fd} is used by a datagram transport')
+        if check_watchers and fd in self._fd_watchers:
+            raise RuntimeError(f'File descriptor {fd} already has an I/O watcher')
+
+    def _watch_datagram(self, int fd, bint write, callback):
+        cdef int events = hv.HV_WRITE if write else hv.HV_READ
+        if callback is None:
+            self._fd_watch_remove(fd, events)
+        else:
+            self._fd_watch_add(fd, events, callback, ())
 
     cdef _fd_watch_add(self, int fd, int events, object callback, tuple args):
         cdef _FDWatcher w
@@ -1388,6 +1458,20 @@ cdef class Loop:
         tr._protocol = protocol
         tr._initialize()
         return tr, protocol
+
+    async def create_datagram_endpoint(
+        self, protocol_factory, local_addr=None, remote_addr=None, *,
+        family=0, proto=0, flags=0, reuse_address=_REUSE_ADDRESS_UNSET,
+        reuse_port=None, allow_broadcast=None, sock=None,
+    ):
+        """Create a datagram transport and protocol, taking ownership of sock."""
+        self._check_closed()
+        return await _create_datagram_endpoint(
+            self, self._datagram_transports, _set_reuseport, protocol_factory,
+            local_addr, remote_addr, family=family, proto=proto, flags=flags,
+            reuse_address=reuse_address, reuse_port=reuse_port,
+            allow_broadcast=allow_broadcast, sock=sock,
+        )
 
     async def create_server(self, protocol_factory, host=None, port=None, *,
                             family=socket_module.AF_UNSPEC,

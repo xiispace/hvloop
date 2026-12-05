@@ -10,8 +10,8 @@ WebSocket and TLS.
 
 > **Status:** alpha. The full test suite passes on macOS/Linux and hvloop runs
 > real uvicorn + FastAPI workloads, but it has not been battle-tested in
-> production yet. Windows is covered by CI but less exercised. UDP, subprocess
-> and pipe transports are not implemented.
+> production yet. Windows is covered by CI but less exercised. Subprocess and pipe
+> transports are not implemented.
 
 ## Installation
 hvloop requires Python 3.10 or greater.
@@ -155,13 +155,14 @@ hvloop currently implements:
   `ssl_shutdown_timeout` (3.11+), built on the stdlib
   `asyncio.sslproto.SSLProtocol` (MemoryBIO), so any `ssl.SSLContext`
   works unchanged — `uvicorn --ssl-certfile/--ssl-keyfile` included;
+- UDP: `create_datagram_endpoint` (IPv4/IPv6 or an existing datagram socket),
+  plus `sock_recvfrom`, `sock_recvfrom_into`, and `sock_sendto`;
 - `sock_recv` / `sock_recv_into` / `sock_sendall` / `sock_connect` /
   `sock_accept`;
 - `add_reader`/`add_writer`/`remove_reader`/`remove_writer`;
 - Unix signal handling (`add_signal_handler`/`remove_signal_handler`).
 
-UDP (`create_datagram_endpoint`), subprocess and pipe APIs are not
-implemented yet.
+Subprocess and pipe APIs are not implemented yet.
 
 ## Benchmarks
 

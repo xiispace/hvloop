@@ -74,7 +74,7 @@ build.verbose = true
 editable.mode = "redirect"
 install.strip = false
 
-# Keep the wheel lean: only the package (__init__.py + compiled _core) ships.
+# Keep the wheel lean: ship the Python package and compiled extension.
 # Cython sources/headers are build-time inputs (present in the sdist), and
 # libhv's own install artifacts are suppressed via EXCLUDE_FROM_ALL in
 # CMakeLists.txt -- the excludes below are the second line of defense.
@@ -100,6 +100,7 @@ sdist.include = [
     "vendor/libhv/**",          # libhv source code (git submodule)
     "tests/LICENSE-uvloop",     # license for adapted upstream tests
     "tests/**/*.py",            # test suite
+    "tests/LICENSE-uvloop",     # license for migrated compatibility tests
     "tests/certs/**",           # committed TLS test certificates
 
     "CMakeLists.txt",           # Build configuration
