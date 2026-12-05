@@ -422,20 +422,27 @@ def test_write_eof(loop, high_water):
             return p
 
         server = await loop.create_server(factory, "127.0.0.1", 0)
-        port = server.sockets[0].getsockname()[1]
+        listener = server.sockets[0]
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+        port = listener.getsockname()[1]
 
         cp = Recorder(loop)
         tr, _ = await loop.create_connection(lambda: cp, "127.0.0.1", port)
         assert tr.can_write_eof() is True
 
-        # Force a queued tail and exercise EOF notification both with and
-        # without a paused protocol. The socket extra is a dup of the same fd.
+        # Winsock can accept an entire large send into an empty send buffer.
+        # Make separate writes without yielding to the reader until enough
+        # bytes are queued to distinguish the two flow-control watermarks.
         tr.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
         tr.set_write_buffer_limits(high=high_water)
-        payload = b"w" * (2 * 1024 * 1024)
-        tr.write(payload)
-        assert tr.get_write_buffer_size() > 0
-        assert cp.pauses == int(tr.get_write_buffer_size() > high_water)
+        chunk = b"w" * 65536
+        for chunks_sent in range(1, 65):
+            tr.write(chunk)
+            if tr.get_write_buffer_size() >= len(chunk):
+                break
+        assert tr.get_write_buffer_size() >= len(chunk)
+        assert cp.pauses == int(high_water < len(chunk))
+        payload = chunk * chunks_sent
         tr.write_eof()  # SHUT_WR once the libhv write buffer drains
         with pytest.raises(RuntimeError):
             tr.write(b"after eof")
