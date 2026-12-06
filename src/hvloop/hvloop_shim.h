@@ -636,13 +636,41 @@ static inline int hvloop_connect_nb(int fd, struct sockaddr* addr, int addrlen, 
 #endif
 
 /* ---------------------------------------------------------------------------
- * Fast pure-C Handle, ready ring buffer, call_soon & drain loop.
+ * Python-specific helpers for kqueue TCP reads and the ready queue.
  * Compiled only when included from Cython (<Python.h> already included).
  * ------------------------------------------------------------------------- */
 #ifdef Py_PYTHON_H
 
+#include <errno.h>
 #include <stddef.h>
 #include <string.h>
+
+static inline PyObject* hvloop_recv_pybytes(int fd, int64_t avail, int* out_err) {
+#if HVLOOP_USE_KQUEUE
+    size_t want = (avail > 65536) ? 65536 : (size_t)avail;
+    PyObject* b = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)want);
+    if (b == NULL) {
+        *out_err = ENOMEM;
+        return NULL;
+    }
+    *out_err = 0;
+    int64_t n = hvloop_recv_nb(fd, PyBytes_AS_STRING(b), want, out_err);
+    if (n <= 0) {
+        Py_DECREF(b);
+        return NULL;
+    }
+    if ((size_t)n < want && _PyBytes_Resize(&b, (Py_ssize_t)n) < 0) {
+        *out_err = ENOMEM;
+        return NULL;
+    }
+    return b;
+#else
+    (void)fd;
+    (void)avail;
+    *out_err = ENOSYS;
+    return NULL;
+#endif
+}
 
 typedef struct hvloop_ready_s {
     PyObject** buf;

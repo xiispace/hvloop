@@ -73,48 +73,8 @@ cdef extern from "Python.h":
                                size_t nargsf, PyObject* kwnames)
     PyObject** PySequence_Fast_ITEMS(object o) noexcept
     void Py_DECREF_raw "Py_DECREF"(PyObject* o) noexcept
-    int _PyBytes_Resize(PyObject** pv, Py_ssize_t newsize) noexcept
     object PyErr_GetRaisedException() noexcept
     void PyErr_SetRaisedException(object exc) noexcept
-
-cdef extern from *:
-    """
-    #include <errno.h>
-    #include <unistd.h>
-    static inline PyObject* hvloop_recv_pybytes(int fd, int64_t avail, int* out_err) {
-        size_t want = (avail > 65536) ? 65536 : (size_t)avail;
-        PyObject* b = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)want);
-        if (b == NULL) {
-            *out_err = ENOMEM;
-            return NULL;
-        }
-        char* buf = PyBytes_AS_STRING(b);
-        for (;;) {
-            ssize_t n = read(fd, buf, want);
-            if (n >= 0) {
-                if (n == 0) {
-                    Py_DECREF(b);
-                    *out_err = 0;
-                    return NULL;
-                }
-                if ((size_t)n < want) {
-                    if (_PyBytes_Resize(&b, (Py_ssize_t)n) < 0) {
-                        *out_err = ENOMEM;
-                        return NULL;
-                    }
-                }
-                *out_err = 0;
-                return b;
-            }
-            int err = errno;
-            if (err == EINTR) continue;
-            Py_DECREF(b);
-            *out_err = err;
-            return NULL;
-        }
-    }
-    """
-    PyObject* hvloop_recv_pybytes(int fd, int64_t avail, int* out_err) noexcept
 
 from .includes cimport hv
 
@@ -3150,7 +3110,7 @@ cdef class TCPTransport:
             if self._fd_slot is NULL or self._closing or self._paused:
                 return
             if rounds == 0 and avail > 0 and not self._proto_buffered:
-                bp = hvloop_recv_pybytes(self._fd, avail, &err)
+                bp = hv.hvloop_recv_pybytes(self._fd, avail, &err)
                 if bp is not NULL:
                     data = <object>bp
                     Py_DECREF_raw(bp)

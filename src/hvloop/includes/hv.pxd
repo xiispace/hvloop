@@ -197,6 +197,8 @@ cdef extern from "hvloop_shim.h" nogil:
     int hvloop_connect_nb(int fd, sockaddr* addr, int addrlen, int* out_err)
 
 cdef extern from "hvloop_shim.h":
+    PyObject* hvloop_recv_pybytes(int fd, int64_t avail, int* out_err) noexcept
+
     ctypedef struct hvloop_ready_t:
         PyObject** buf
         Py_ssize_t head
