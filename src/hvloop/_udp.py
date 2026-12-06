@@ -7,6 +7,7 @@ import warnings
 from asyncio.transports import _FlowControlMixin
 from asyncio.trsock import TransportSocket
 from collections import deque
+from typing import TYPE_CHECKING
 
 _REUSE_ADDRESS_UNSET = object()
 _INET_FAMILIES = (socket.AF_INET, socket.AF_INET6)
@@ -159,11 +160,18 @@ async def create_datagram_endpoint(
 
 
 class _DatagramTransport(_FlowControlMixin, asyncio.DatagramTransport):
-    def __init__(self, loop, sock, protocol, transports):
+    if TYPE_CHECKING:
+        # The stdlib mixin implements these methods, whose stubs omit them.
+        def _maybe_pause_protocol(self) -> None: ...
+        def _maybe_resume_protocol(self) -> None: ...
+
+    def __init__(
+        self, loop, sock: socket.socket, protocol: asyncio.DatagramProtocol, transports
+    ):
         super().__init__(loop=loop)
-        self._sock = sock
+        self._sock: socket.socket | None = sock
         self._fd = sock.fileno()
-        self._protocol = protocol
+        self._protocol: asyncio.DatagramProtocol | None = protocol
         self._transports = transports
         self._buffer = deque()
         self._buffer_size = 0
@@ -228,6 +236,7 @@ class _DatagramTransport(_FlowControlMixin, asyncio.DatagramTransport):
             self._reading = True
 
     def _read_ready(self):
+        assert self._sock is not None and self._protocol is not None
         try:
             data, address = self._sock.recvfrom(65536)
         except (BlockingIOError, InterruptedError):
@@ -245,6 +254,7 @@ class _DatagramTransport(_FlowControlMixin, asyncio.DatagramTransport):
             return
         if addr is None:
             raise ValueError("an address is required for an unconnected socket")
+        assert self._sock is not None
         family = self._sock.family
         if family not in _INET_FAMILIES:
             return
@@ -269,6 +279,7 @@ class _DatagramTransport(_FlowControlMixin, asyncio.DatagramTransport):
             raise ValueError("socket family mismatch") from None
 
     def _send(self, data, address):
+        assert self._sock is not None and self._protocol is not None
         try:
             if self._extra["peername"] is None:
                 self._sock.sendto(data, address)
@@ -349,6 +360,7 @@ class _DatagramTransport(_FlowControlMixin, asyncio.DatagramTransport):
             self._close_handle = self._loop.call_soon(self._connection_lost)
 
     def _connection_lost(self):
+        assert self._protocol is not None
         try:
             self._protocol.connection_lost(None)
         finally:
@@ -363,6 +375,7 @@ class _DatagramTransport(_FlowControlMixin, asyncio.DatagramTransport):
             self._close_handle.cancel()
             self._close_handle = None
         self._transports.pop(self._fd, None)
-        self._sock.close()
+        if self._sock is not None:
+            self._sock.close()
         self._sock = None
         self._protocol = None

@@ -49,7 +49,6 @@ websockets = pytest.importorskip("websockets")
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect  # noqa: E402
 from fastapi.responses import StreamingResponse  # noqa: E402
 
-
 # ---------------------------------------------------------------------------
 # HTTP protocol matrix: h11 is always available; add httptools when installed
 # so we cover both of uvicorn's HTTP implementations against our transport.
@@ -68,6 +67,7 @@ def make_app(lifespan_events=None):
     can be asserted."""
     lifespan = None
     if lifespan_events is not None:
+
         @contextlib.asynccontextmanager
         async def lifespan(_app):  # noqa: F811
             lifespan_events.append("startup")
@@ -103,6 +103,7 @@ def make_app(lifespan_events=None):
             for i in range(5):
                 yield f"chunk{i}\n".encode()
                 await asyncio.sleep(0)
+
         return StreamingResponse(gen(), media_type="text/plain")
 
     @app.websocket("/ws")
@@ -179,9 +180,7 @@ async def running_server(app, **config_kwargs):
 def test_http_json_endpoint(loop, http_protocol):
     async def main():
         async with running_server(APP, http=http_protocol) as (_server, port):
-            async with httpx.AsyncClient(
-                base_url=f"http://127.0.0.1:{port}"
-            ) as client:
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
                 r = await client.get("/json")
                 assert r.status_code == 200
                 assert r.json() == {"framework": "fastapi", "value": 123}
@@ -193,9 +192,7 @@ def test_http_json_endpoint(loop, http_protocol):
 def test_http_path_and_query_params(loop, http_protocol):
     async def main():
         async with running_server(APP, http=http_protocol) as (_server, port):
-            async with httpx.AsyncClient(
-                base_url=f"http://127.0.0.1:{port}"
-            ) as client:
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
                 r = await client.get("/items/42", params={"q": "hello"})
                 assert r.status_code == 200
                 assert r.json() == {"item_id": 42, "q": "hello", "doubled": 84}
@@ -214,11 +211,10 @@ def test_http_path_and_query_params(loop, http_protocol):
 def test_http_async_and_sync_endpoints(loop):
     """async def endpoints run on the loop (main) thread; plain def endpoints
     run in the thread pool (not the main thread)."""
+
     async def main():
         async with running_server(APP) as (_server, port):
-            async with httpx.AsyncClient(
-                base_url=f"http://127.0.0.1:{port}"
-            ) as client:
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
                 ra = await client.get("/async")
                 assert ra.status_code == 200
                 assert ra.json() == {"mode": "async", "on_main_thread": True}
@@ -235,9 +231,7 @@ def test_http_async_and_sync_endpoints(loop):
 def test_http_streaming_response(loop):
     async def main():
         async with running_server(APP) as (_server, port):
-            async with httpx.AsyncClient(
-                base_url=f"http://127.0.0.1:{port}"
-            ) as client:
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
                 expected = b"".join(f"chunk{i}\n".encode() for i in range(5))
 
                 # Buffered read.
@@ -260,11 +254,10 @@ def test_http_streaming_response(loop):
 
 def test_http_concurrent_requests(loop):
     """Many concurrent in-flight requests on one loop stay correct."""
+
     async def main():
         async with running_server(APP) as (_server, port):
-            async with httpx.AsyncClient(
-                base_url=f"http://127.0.0.1:{port}"
-            ) as client:
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
                 results = await asyncio.gather(
                     *(client.get(f"/items/{i}") for i in range(25))
                 )
@@ -286,9 +279,7 @@ def test_lifespan_startup_shutdown_order(loop):
         async with running_server(app, lifespan="on") as (_server, port):
             # startup must have fired before we can serve a request.
             assert events == ["startup"]
-            async with httpx.AsyncClient(
-                base_url=f"http://127.0.0.1:{port}"
-            ) as client:
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
                 r = await client.get("/json")
                 assert r.status_code == 200
             # shutdown has not fired yet (server still running).
@@ -340,9 +331,7 @@ def test_websocket_two_connections_isolated(loop):
 def test_graceful_should_exit_releases_port(loop):
     async def main():
         async with running_server(APP) as (_server, port):
-            async with httpx.AsyncClient(
-                base_url=f"http://127.0.0.1:{port}"
-            ) as client:
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
                 assert (await client.get("/json")).status_code == 200
         # Server has stopped; the listen port must be free to rebind.
         s = socket.socket()
@@ -372,9 +361,7 @@ def test_graceful_should_exit_releases_port(loop):
 def test_sigint_graceful_return(loop):
     async def main():
         async with running_server(APP) as (server, port):
-            async with httpx.AsyncClient(
-                base_url=f"http://127.0.0.1:{port}"
-            ) as client:
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
                 assert (await client.get("/json")).status_code == 200
             # Deliver SIGINT: uvicorn's handle_exit sets should_exit=True and
             # main_loop() notices it on its next 0.1s tick, so serve() returns.
@@ -434,11 +421,13 @@ async def _loopclass_app(scope, receive, send):
     assert scope["type"] == "http"
     cls = type(asyncio.get_running_loop())
     body = f"{cls.__module__}.{cls.__qualname__}".encode()
-    await send({
-        "type": "http.response.start",
-        "status": 200,
-        "headers": [(b"content-type", b"text/plain")],
-    })
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [(b"content-type", b"text/plain")],
+        }
+    )
     await send({"type": "http.response.body", "body": body})
 
 

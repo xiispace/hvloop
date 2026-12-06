@@ -1,4 +1,4 @@
-.PHONY: help install dev-install test test-cov lint format clean build \
+.PHONY: help install dev-install test test-cov lint typecheck format clean build \
         configure build-ext install-ext dev-ext watch ci
 
 # Default target
@@ -8,8 +8,9 @@ help:
 	@echo "  dev-install  Install with development dependencies"
 	@echo "  test         Run tests"
 	@echo "  test-cov     Run tests with coverage"
-	@echo "  lint         Run linting"
-	@echo "  format       Format code"
+	@echo "  lint         Check Python lint and formatting with Ruff"
+	@echo "  typecheck    Check Python types with ty"
+	@echo "  format       Fix Python lint and format with Ruff"
 	@echo "  clean        Clean build artifacts"
 	@echo "  build        Build package"
 	@echo "  configure    Configure CMake build (for incremental dev builds)"
@@ -50,13 +51,16 @@ test-cov:
 
 # Run linting
 lint:
-	uv run ruff check .
-	uv run mypy src/hvloop
+	uv run --locked --extra dev ruff check .
+	uv run --locked --extra dev ruff format --check .
+
+typecheck:
+	uv run --locked --extra dev ty check src/hvloop
 
 # Format code
 format:
-	uv run black .
-	uv run ruff check --fix .
+	uv run --locked --extra dev ruff check --fix .
+	uv run --locked --extra dev ruff format .
 
 # Clean build artifacts
 clean:
@@ -107,4 +111,4 @@ watch:
 		entr -c sh -c '$(MAKE) dev-ext'
 
 # Build and test in CI
-ci: dev-install test lint
+ci: dev-install test lint typecheck

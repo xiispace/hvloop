@@ -23,7 +23,6 @@ import asyncio
 import pathlib
 import socket
 import ssl
-import sys
 
 import pytest
 
@@ -89,25 +88,28 @@ class _Collector(asyncio.Protocol):
 # ---------------------------------------------------------------------------
 # echo + payload sizes
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("payload", [b"hello-tls", b"x" * (1024 * 1024 + 17)],
-                         ids=["small", "1MB+"])
+@pytest.mark.parametrize(
+    "payload", [b"hello-tls", b"x" * (1024 * 1024 + 17)], ids=["small", "1MB+"]
+)
 def test_tls_echo_roundtrip(loop, payload):
     async def main():
-        server = await loop.create_server(
-            _Echo, "127.0.0.1", 0, ssl=_server_ctx())
+        server = await loop.create_server(_Echo, "127.0.0.1", 0, ssl=_server_ctx())
         port = server.sockets[0].getsockname()[1]
 
         cp = _Collector(loop)
         tr, proto = await loop.create_connection(
-            lambda: cp, "127.0.0.1", port,
-            ssl=_client_ctx(), server_hostname="localhost")
+            lambda: cp,
+            "127.0.0.1",
+            port,
+            ssl=_client_ctx(),
+            server_hostname="localhost",
+        )
         assert proto is cp
         # The caller gets the SSL app-transport, not the raw TCP transport.
         assert tr.get_extra_info("ssl_object") is not None
 
         tr.write(payload)
-        await asyncio.wait_for(
-            _wait_for_len(cp, len(payload)), 30)
+        await asyncio.wait_for(_wait_for_len(cp, len(payload)), 30)
         assert bytes(cp.data) == payload
 
         tr.close()
@@ -129,21 +131,19 @@ async def _wait_for_len(cp, n):
 def test_tls_get_extra_info(loop):
     async def main():
         client_ctx = _client_ctx()
-        server = await loop.create_server(
-            _Echo, "127.0.0.1", 0, ssl=_server_ctx())
+        server = await loop.create_server(_Echo, "127.0.0.1", 0, ssl=_server_ctx())
         port = server.sockets[0].getsockname()[1]
 
         cp = _Collector(loop)
         tr, _ = await loop.create_connection(
-            lambda: cp, "127.0.0.1", port,
-            ssl=client_ctx, server_hostname="localhost")
+            lambda: cp, "127.0.0.1", port, ssl=client_ctx, server_hostname="localhost"
+        )
 
         ssl_obj = tr.get_extra_info("ssl_object")
         assert isinstance(ssl_obj, ssl.SSLObject)
         peercert = tr.get_extra_info("peercert")
         assert peercert, "client must see the server certificate"
-        sans = dict.fromkeys(
-            v for _k, v in peercert.get("subjectAltName", ()))
+        sans = dict.fromkeys(v for _k, v in peercert.get("subjectAltName", ()))
         assert "localhost" in sans
         assert tr.get_extra_info("sslcontext") is client_ctx
         # Raw-transport info is forwarded through the SSL app-transport.
@@ -174,18 +174,21 @@ def test_tls_handshake_failure_untrusted_cert(loop):
             app_protos.append(p)
             return p
 
-        server = await loop.create_server(
-            factory, "127.0.0.1", 0, ssl=_server_ctx())
+        server = await loop.create_server(factory, "127.0.0.1", 0, ssl=_server_ctx())
         port = server.sockets[0].getsockname()[1]
 
         # Default client context WITHOUT our CA: verification must fail.
         with pytest.raises(ssl.SSLCertVerificationError):
             await asyncio.wait_for(
                 loop.create_connection(
-                    lambda: _Collector(loop), "127.0.0.1", port,
+                    lambda: _Collector(loop),
+                    "127.0.0.1",
+                    port,
                     ssl=ssl.create_default_context(),
-                    server_hostname="localhost"),
-                15)
+                    server_hostname="localhost",
+                ),
+                15,
+            )
 
         # Server side: the handshake failed before the app protocol was
         # connected, so the app protocol never sees the connection and the
@@ -196,16 +199,21 @@ def test_tls_handshake_failure_untrusted_cert(loop):
         # from a broken transport/protocol wiring.)
         await asyncio.sleep(0.1)
         for p in app_protos:
-            assert p.transport is None, \
+            assert p.transport is None, (
                 "app protocol must not see a failed-handshake connection"
+            )
         for e in server_errors:
             assert e is None or isinstance(e, OSError), server_errors
 
         # ... and a well-configured client still connects fine afterwards.
         cp = _Collector(loop)
         tr, _ = await loop.create_connection(
-            lambda: cp, "127.0.0.1", port,
-            ssl=_client_ctx(), server_hostname="localhost")
+            lambda: cp,
+            "127.0.0.1",
+            port,
+            ssl=_client_ctx(),
+            server_hostname="localhost",
+        )
         tr.write(b"still alive")
         await asyncio.wait_for(_wait_for_len(cp, 11), 10)
         tr.close()
@@ -225,16 +233,21 @@ def test_tls_ssl_true_uses_default_context(loop):
     """ssl=True builds a default (verifying) client context: against our
     self-signed server the handshake must fail verification -- proving the
     default-context path is wired, without needing a public CA."""
+
     async def main():
-        server = await loop.create_server(
-            _Echo, "127.0.0.1", 0, ssl=_server_ctx())
+        server = await loop.create_server(_Echo, "127.0.0.1", 0, ssl=_server_ctx())
         port = server.sockets[0].getsockname()[1]
         with pytest.raises(ssl.SSLCertVerificationError):
             await asyncio.wait_for(
                 loop.create_connection(
-                    lambda: _Collector(loop), "127.0.0.1", port,
-                    ssl=True, server_hostname="localhost"),
-                15)
+                    lambda: _Collector(loop),
+                    "127.0.0.1",
+                    port,
+                    ssl=True,
+                    server_hostname="localhost",
+                ),
+                15,
+            )
         server.close()
         await asyncio.wait_for(server.wait_closed(), 10)
 
@@ -245,7 +258,7 @@ def test_tls_ssl_true_uses_default_context(loop):
 # flow control under TLS: bulk transfer with drain() must not deadlock
 # ---------------------------------------------------------------------------
 def test_tls_flow_control_bulk_no_deadlock(loop):
-    total = 8 * 1024 * 1024   # 8 MiB each direction
+    total = 8 * 1024 * 1024  # 8 MiB each direction
     chunk = 64 * 1024
 
     async def main():
@@ -261,20 +274,19 @@ def test_tls_flow_control_bulk_no_deadlock(loop):
             finally:
                 writer.close()
 
-        server = await asyncio.start_server(
-            handle, "127.0.0.1", 0, ssl=_server_ctx())
+        server = await asyncio.start_server(handle, "127.0.0.1", 0, ssl=_server_ctx())
         port = server.sockets[0].getsockname()[1]
 
         reader, writer = await asyncio.open_connection(
-            "127.0.0.1", port, ssl=_client_ctx(),
-            server_hostname="localhost")
+            "127.0.0.1", port, ssl=_client_ctx(), server_hostname="localhost"
+        )
 
         async def pump_out():
             sent = 0
             payload = b"\xab" * chunk
             while sent < total:
                 writer.write(payload)
-                await writer.drain()     # exercises pause/resume_writing
+                await writer.drain()  # exercises pause/resume_writing
                 sent += len(payload)
 
         async def pump_in():
@@ -309,11 +321,13 @@ def test_uvicorn_tls_smoke(loop):
     async def app(scope, receive, send):
         assert scope["type"] == "http"
         assert scope["scheme"] == "https"
-        await send({
-            "type": "http.response.start",
-            "status": 200,
-            "headers": [(b"content-type", b"text/plain")],
-        })
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"text/plain")],
+            }
+        )
         await send({"type": "http.response.body", "body": b"hello-tls"})
 
     async def main():
@@ -348,7 +362,7 @@ def test_uvicorn_tls_smoke(loop):
             server.should_exit = True
             try:
                 await asyncio.wait_for(asyncio.shield(task), 15)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 task.cancel()
 
     loop.run_until_complete(asyncio.wait_for(main(), 60))
@@ -361,31 +375,26 @@ def _free_port():
 
 
 # ---------------------------------------------------------------------------
-# version-gated parameter surface
+# TLS shutdown with an explicit timeout
 # ---------------------------------------------------------------------------
-def test_ssl_shutdown_timeout_gate(loop):
+def test_ssl_shutdown_timeout(loop):
     async def main():
-        if sys.version_info >= (3, 11):
-            # Accepted (passed through to sslproto) -- pair it with a real
-            # handshake so the parameter reaches SSLProtocol.
-            server = await loop.create_server(
-                _Echo, "127.0.0.1", 0, ssl=_server_ctx(),
-                ssl_shutdown_timeout=5.0)
-            port = server.sockets[0].getsockname()[1]
-            cp = _Collector(loop)
-            tr, _ = await loop.create_connection(
-                lambda: cp, "127.0.0.1", port,
-                ssl=_client_ctx(), server_hostname="localhost",
-                ssl_shutdown_timeout=5.0)
-            tr.close()
-            await asyncio.wait_for(cp.closed, 10)
-            server.close()
-            await asyncio.wait_for(server.wait_closed(), 10)
-        else:
-            # 3.10: pre-3.11 sslproto has no ssl_shutdown_timeout.
-            with pytest.raises(TypeError):
-                await loop.create_server(
-                    _Echo, "127.0.0.1", 0, ssl=_server_ctx(),
-                    ssl_shutdown_timeout=5.0)
+        server = await loop.create_server(
+            _Echo, "127.0.0.1", 0, ssl=_server_ctx(), ssl_shutdown_timeout=5.0
+        )
+        port = server.sockets[0].getsockname()[1]
+        cp = _Collector(loop)
+        tr, _ = await loop.create_connection(
+            lambda: cp,
+            "127.0.0.1",
+            port,
+            ssl=_client_ctx(),
+            server_hostname="localhost",
+            ssl_shutdown_timeout=5.0,
+        )
+        tr.close()
+        await asyncio.wait_for(cp.closed, 10)
+        server.close()
+        await asyncio.wait_for(server.wait_closed(), 10)
 
     loop.run_until_complete(asyncio.wait_for(main(), 30))

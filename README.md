@@ -14,7 +14,7 @@ WebSocket and TLS.
 > transports are not implemented.
 
 ## Installation
-hvloop requires Python 3.10 or greater.
+hvloop requires Python 3.12 or greater.
 ```shell
 $ pip install hvloop
 ```
@@ -47,7 +47,7 @@ async def main():
 
 hvloop.run(main())                      # like asyncio.run(), but on hvloop
 
-# equivalently, on Python 3.11+:
+# equivalently:
 with asyncio.Runner(loop_factory=hvloop.new_event_loop) as runner:
     runner.run(main())
 ```
@@ -152,7 +152,7 @@ hvloop currently implements:
   `serve_forever`/`sockets`);
 - TLS: `create_server(ssl=...)` and `create_connection(ssl=...,
   server_hostname=...)` including `ssl_handshake_timeout` /
-  `ssl_shutdown_timeout` (3.11+), built on the stdlib
+  `ssl_shutdown_timeout`, built on the stdlib
   `asyncio.sslproto.SSLProtocol` (MemoryBIO), so any `ssl.SSLContext`
   works unchanged — `uvicorn --ssl-certfile/--ssl-keyfile` included;
 - UDP: `create_datagram_endpoint` (IPv4/IPv6 or an existing datagram socket),

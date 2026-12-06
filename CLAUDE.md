@@ -113,7 +113,6 @@ or busy-spins that tests may not immediately catch.
 - **TLS reuses stdlib `asyncio.sslproto.SSLProtocol`** (MemoryBIO), *not*
   libhv's OpenSSL. This keeps any `ssl.SSLContext` working and avoids an
   OpenSSL link/distribution dependency. libhv is built with `WITH_OPENSSL=OFF`.
-  Code is version-gated (`_PY311`) for the 3.10 vs 3.11+ sslproto differences.
 - **`add_reader`/`add_writer` replace libhv's io callback.** We `hio_add` our
   own raw callback (libhv then won't read/write the fd itself) and translate
   `hio_revents` into the reader/writer handles, clearing revents afterward
@@ -128,7 +127,7 @@ or busy-spins that tests may not immediately catch.
 
 ## Known Windows limitations
 
-CI runs the full matrix (Linux/macOS/Windows × py3.10/3.14). Windows-specific
+CI runs the full matrix (Linux/macOS/Windows × py3.12/3.14). Windows-specific
 notes:
 
 - **Signals are Unix-only** — `add_signal_handler`/`remove_signal_handler` raise

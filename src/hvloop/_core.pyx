@@ -50,7 +50,6 @@ from cpython.bytes cimport (PyBytes_FromStringAndSize, PyBytes_AS_STRING,
                             PyBytes_GET_SIZE)
 
 from .includes cimport hv
-from .includes.python cimport PY_VERSION_HEX
 
 # Forward declarations: Loop's create_connection/create_server reference these
 # extension types, which are defined further down in this file (single
@@ -78,9 +77,6 @@ cdef object deque_popleft = collections.deque.popleft
 # htimer anyway, so when there are timers we still wake on time; when there are
 # none we block here until a wakeup eventfd write arrives. ~1 day.
 cdef int _MAX_BLOCK_MS = 86400000
-
-# Python version gate for create_task(context=...) (3.11+).
-cdef int _PY311 = PY_VERSION_HEX >= 0x030b0000
 
 # ----- TCP transport constants (plan section 6) ----------------------------
 # Default write flow-control watermarks, matching asyncio's
@@ -674,17 +670,11 @@ cdef class Loop:
     def create_task(self, coro, *, name=None, context=None):
         self._check_closed()
         if self._task_factory is None:
-            if _PY311:
-                task = aio_Task(coro, loop=self, name=name, context=context)
-            else:
-                if context is not None:
-                    raise TypeError(
-                        "'context' is only supported on Python 3.11+")
-                task = aio_Task(coro, loop=self, name=name)
+            task = aio_Task(coro, loop=self, name=name, context=context)
             if task._source_traceback:
                 del task._source_traceback[-1]
         else:
-            if _PY311 and context is not None:
+            if context is not None:
                 task = self._task_factory(self, coro, context=context)
             else:
                 task = self._task_factory(self, coro)
@@ -1338,10 +1328,6 @@ cdef class Loop:
         if ssl_shutdown_timeout is not None and not ssl:
             raise ValueError(
                 'ssl_shutdown_timeout is only meaningful with ssl')
-        if ssl_shutdown_timeout is not None and not _PY311:
-            raise TypeError(
-                'ssl_shutdown_timeout requires Python 3.11+ '
-                '(pre-3.11 asyncio.sslproto has no such parameter)')
         if sock is not None:
             _check_ssl_socket(sock)
 
@@ -1439,7 +1425,7 @@ cdef class Loop:
                     self, protocol, sslcontext, waiter, False,
                     server_hostname, ssl_handshake_timeout,
                     ssl_shutdown_timeout)
-                app_transport = _ssl_app_transport(ssl_protocol)
+                app_transport = ssl_protocol._get_app_transport()
             except BaseException:
                 tr._teardown_failed_connect()
                 raise
@@ -1503,10 +1489,6 @@ cdef class Loop:
         if ssl_shutdown_timeout is not None and ssl is None:
             raise ValueError(
                 'ssl_shutdown_timeout is only meaningful with ssl')
-        if ssl_shutdown_timeout is not None and not _PY311:
-            raise TypeError(
-                'ssl_shutdown_timeout requires Python 3.11+ '
-                '(pre-3.11 asyncio.sslproto has no such parameter)')
         if sock is not None:
             _check_ssl_socket(sock)
 
@@ -1878,35 +1860,12 @@ cdef object _make_ssl_protocol(Loop loop, object app_protocol,
                                bint server_side, object server_hostname,
                                object ssl_handshake_timeout,
                                object ssl_shutdown_timeout):
-    # Version gate (plan section 8 / M4): Python 3.11 rewrote asyncio.sslproto
-    # (SSLProtocol became a BufferedProtocol with an explicit state machine)
-    # and added the ssl_shutdown_timeout parameter. The 3.10 SSLProtocol is a
-    # plain streaming Protocol without that parameter -- construct accordingly.
-    # Passing None for a timeout lets sslproto substitute its own defaults
-    # (constants.SSL_HANDSHAKE_TIMEOUT / SSL_SHUTDOWN_TIMEOUT) on every
-    # supported version. Both variants handle sslcontext=None client-side via
-    # _create_transport_context() (and reject it server-side).
-    if _PY311:
-        return _SSLProtocol(
-            loop, app_protocol, sslcontext, waiter,
-            server_side, server_hostname,
-            ssl_handshake_timeout=ssl_handshake_timeout,
-            ssl_shutdown_timeout=ssl_shutdown_timeout)
-    # Python 3.10 path (best effort: not locally verifiable on this 3.14
-    # dev box, exercised by the CI matrix).
+    # Passing None lets sslproto use its default timeouts.
     return _SSLProtocol(
         loop, app_protocol, sslcontext, waiter,
         server_side, server_hostname,
-        ssl_handshake_timeout=ssl_handshake_timeout)
-
-
-cdef object _ssl_app_transport(object ssl_protocol):
-    # 3.12+ creates the app-side transport lazily via _get_app_transport();
-    # 3.10/3.11 construct it eagerly in __init__.
-    get_app = getattr(ssl_protocol, '_get_app_transport', None)
-    if get_app is not None:
-        return get_app()
-    return ssl_protocol._app_transport
+        ssl_handshake_timeout=ssl_handshake_timeout,
+        ssl_shutdown_timeout=ssl_shutdown_timeout)
 
 
 cdef inline void _pump_base_exc(Loop loop, object exc):

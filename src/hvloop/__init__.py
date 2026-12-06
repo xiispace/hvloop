@@ -12,7 +12,6 @@ Public API (M1):
 from __future__ import annotations
 
 import asyncio as _asyncio
-import sys as _sys
 import typing as _typing
 
 from ._core import Loop as _CoreLoop
@@ -29,15 +28,30 @@ __all__ = (
 __version__ = "0.2.0"
 
 
-class Loop(_CoreLoop, _asyncio.AbstractEventLoop):
+class Loop(_CoreLoop, _asyncio.AbstractEventLoop):  # ty: ignore[incompatible-method-override, lost-keyword-for-regular-parameter]
     """The hvloop event loop.
 
     ``_core.Loop`` is a Cython ``cdef class`` and cannot directly inherit from
     the pure-Python ``AbstractEventLoop`` ABC, so we compose them here (the
-    same pattern uvloop uses). The concrete C methods satisfy the abstract
-    interface; ABCMeta's ``__subclasshook__`` accepts the subclass because all
-    abstract methods are provided.
+    same pattern uvloop uses). The Cython handles and server expose their own
+    types, and some methods support a narrower API than the asyncio base class.
     """
+
+    if _typing.TYPE_CHECKING:
+        # These concrete methods come from asyncio and raise NotImplementedError.
+        async def _unsupported(self, *args: object, **kwargs: object) -> _typing.Never:
+            raise NotImplementedError
+
+        connect_accepted_socket = _unsupported
+        connect_read_pipe = _unsupported
+        connect_write_pipe = _unsupported
+        create_unix_connection = _unsupported
+        create_unix_server = _unsupported
+        sendfile = _unsupported
+        sock_sendfile = _unsupported
+        start_tls = _unsupported
+        subprocess_exec = _unsupported
+        subprocess_shell = _unsupported
 
 
 def new_event_loop() -> Loop:
@@ -52,7 +66,7 @@ class EventLoopPolicy(_asyncio.DefaultEventLoopPolicy):
     watcher / loop bookkeeping is inherited from the default policy.
     """
 
-    def _loop_factory(self) -> Loop:  # type: ignore[override]
+    def _loop_factory(self) -> Loop:
         return new_event_loop()
 
     if _typing.TYPE_CHECKING:
@@ -68,21 +82,23 @@ def install() -> None:
 
     Equivalent to ``asyncio.set_event_loop_policy(hvloop.EventLoopPolicy())``.
     """
-    _asyncio.set_event_loop_policy(EventLoopPolicy())
+    _asyncio.set_event_loop_policy(EventLoopPolicy())  # ty: ignore[deprecated]
 
 
 def uninstall() -> None:
     """Restore the default asyncio event loop policy."""
-    _asyncio.set_event_loop_policy(None)
+    _asyncio.set_event_loop_policy(None)  # ty: ignore[deprecated]
 
 
-def run(main, *, debug: bool | None = None, loop_factory=None):
+def run[Result](
+    main: _typing.Coroutine[_typing.Any, _typing.Any, Result],
+    *,
+    debug: bool | None = None,
+    loop_factory: _typing.Callable[[], _asyncio.AbstractEventLoop] | None = None,
+) -> Result:
     """Run a coroutine on a fresh hvloop event loop, then clean up.
 
-    On Python 3.11+ this delegates to ``asyncio.Runner(loop_factory=...)`` so
-    that ``run_until_complete``, ``shutdown_asyncgens`` and
-    ``shutdown_default_executor`` semantics match the stdlib exactly. On 3.10
-    a hand-rolled equivalent is used.
+    Delegate to ``asyncio.Runner`` for task cancellation and shutdown.
     """
     if not _asyncio.iscoroutine(main):
         raise ValueError(f"a coroutine was expected, got {main!r}")
@@ -90,48 +106,5 @@ def run(main, *, debug: bool | None = None, loop_factory=None):
     if loop_factory is None:
         loop_factory = new_event_loop
 
-    if _sys.version_info >= (3, 11):
-        with _asyncio.Runner(debug=debug, loop_factory=loop_factory) as runner:
-            return runner.run(main)
-
-    # Python 3.10 fallback: replicate asyncio.run() against our loop factory.
-    if _asyncio.events._get_running_loop() is not None:
-        raise RuntimeError(
-            "hvloop.run() cannot be called from a running event loop"
-        )
-    loop = loop_factory()
-    try:
-        _asyncio.set_event_loop(loop)
-        if debug is not None:
-            loop.set_debug(debug)
-        return loop.run_until_complete(main)
-    finally:
-        try:
-            _cancel_all_tasks(loop)
-            loop.run_until_complete(loop.shutdown_asyncgens())
-            loop.run_until_complete(loop.shutdown_default_executor())
-        finally:
-            _asyncio.set_event_loop(None)
-            loop.close()
-
-
-def _cancel_all_tasks(loop) -> None:
-    to_cancel = _asyncio.all_tasks(loop)
-    if not to_cancel:
-        return
-    for task in to_cancel:
-        task.cancel()
-    loop.run_until_complete(
-        _asyncio.gather(*to_cancel, return_exceptions=True)
-    )
-    for task in to_cancel:
-        if task.cancelled():
-            continue
-        if task.exception() is not None:
-            loop.call_exception_handler(
-                {
-                    "message": "unhandled exception during hvloop.run() shutdown",
-                    "exception": task.exception(),
-                    "task": task,
-                }
-            )
+    with _asyncio.Runner(debug=debug, loop_factory=loop_factory) as runner:
+        return runner.run(main)

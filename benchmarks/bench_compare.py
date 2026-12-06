@@ -76,7 +76,7 @@ def main():
     for case in args.case or cases:
         samples = {name: [] for name in names}
         for i in range(args.repeat + 1):
-            for name in (names if i % 2 else reversed(names)):
+            for name in names if i % 2 else reversed(names):
                 rate = sample(backends[name].new_event_loop, case)
                 if i:
                     samples[name].append(rate)
