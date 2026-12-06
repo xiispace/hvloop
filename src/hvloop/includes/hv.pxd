@@ -11,7 +11,8 @@
 # Functions that may block (``hloop_process_events``) are declared ``nogil``
 # so they can be called inside a ``with nogil:`` block.
 
-from libc.stdint cimport uint32_t
+from libc.stdint cimport uint8_t, uint32_t, int64_t
+from cpython.object cimport PyObject
 
 
 cdef extern from "hv/hloop.h" nogil:
@@ -155,3 +156,91 @@ cdef extern from "hvloop_shim.h" nogil:
     void hvloop_hio_release_external(hio_t* io)
     int  hvloop_sockaddr_info(sockaddr* sa, char* ip, int iplen, int* port,
                               uint32_t* flowinfo, uint32_t* scope_id)
+    int  hvloop_fd_sockaddr_info(int fd, int peer, char* ip, int iplen, int* port,
+                                 uint32_t* flowinfo, uint32_t* scope_id)
+
+    enum:
+        HVLOOP_USE_KQUEUE
+        HVLOOP_FD_NONE
+        HVLOOP_FD_TCP
+        HVLOOP_FD_CONNECT
+        HVLOOP_FD_LISTEN
+        HVLOOP_FD_WATCH
+
+    ctypedef struct hvloop_fd_t:
+        int fd
+        uint8_t kind
+        uint8_t wanted
+        uint8_t closed
+        void* obj
+
+    ctypedef struct hvloop_kq_t:
+        pass
+
+    hvloop_kq_t* hvloop_kq_new()
+    void hvloop_kq_free(hvloop_kq_t* kq)
+    void hvloop_kq_wakeup(hvloop_kq_t* kq)
+    void hvloop_kq_drain_wakeup(hvloop_kq_t* kq)
+    hvloop_fd_t* hvloop_kq_fd_alloc(hvloop_kq_t* kq, int fd, uint8_t kind, uint8_t external, void* obj)
+    int hvloop_kq_set_events(hvloop_kq_t* kq, hvloop_fd_t* slot, uint8_t wanted)
+    void hvloop_kq_fd_close(hvloop_kq_t* kq, hvloop_fd_t* slot)
+    int hvloop_kq_poll(hvloop_kq_t* kq, hloop_t* loop, int timeout_ms) nogil
+    void hvloop_kq_end_dispatch(hvloop_kq_t* kq)
+    int hvloop_kq_ev_info(hvloop_kq_t* kq, int idx, void** out_udata, int* out_err, int64_t* out_data)
+    void* hvloop_kq_ev_udata(hvloop_kq_t* kq, int idx)
+    int hvloop_kq_ev_kind(hvloop_kq_t* kq, int idx, int* out_err)
+    void hvloop_tune_unix_sockbuf(int fd)
+    int hvloop_set_nonblocking(int fd)
+    int64_t hvloop_recv_nb(int fd, void* buf, size_t len, int* out_err)
+    int64_t hvloop_send_nb(int fd, const void* buf, size_t len, int* out_err)
+    int hvloop_accept_nb(int listen_fd, int* out_err)
+    int hvloop_connect_nb(int fd, sockaddr* addr, int addrlen, int* out_err)
+
+cdef extern from "hvloop_shim.h":
+    ctypedef struct hvloop_ready_t:
+        PyObject** buf
+        Py_ssize_t head
+        Py_ssize_t tail
+        Py_ssize_t cap
+
+    ctypedef PyObject* (*hvloop_handle_repr_fn)(PyObject* handle, PyObject* cb, Py_ssize_t nargs, PyObject* arg0, PyObject* args, int cancelled)
+    ctypedef int (*hvloop_handle_exc_fn)(PyObject* loop, PyObject* handle, PyObject* cb, Py_ssize_t nargs, PyObject* arg0, PyObject* args)
+    ctypedef int (*hvloop_custom_ctx_run_fn)(PyObject* ctx, PyObject* cb, Py_ssize_t nargs, PyObject* arg0, PyObject* args)
+    ctypedef int (*hvloop_debug_check_cb_fn)(PyObject* loop, PyObject* cb, int threadsafe)
+    ctypedef int (*hvloop_timer_run_fn)(PyObject* timer_handle)
+
+    object hvloop_init_handle_runtime(
+        hvloop_handle_repr_fn repr_cb,
+        hvloop_handle_exc_fn exc_cb,
+        hvloop_custom_ctx_run_fn custom_ctx_cb,
+        hvloop_debug_check_cb_fn debug_cb,
+        PyObject* kw_context_str,
+        PyObject* kw_callback_str,
+    )
+    int hvloop_ready_init(hvloop_ready_t* r, Py_ssize_t init_cap) except -1
+    void hvloop_ready_clear(hvloop_ready_t* r)
+    void hvloop_ready_free(hvloop_ready_t* r)
+    int hvloop_ready_push(hvloop_ready_t* r, PyObject* item) except -1
+    object hvloop_new_handle_c(PyObject* callback, PyObject* cb_args, PyObject* loop_obj, PyObject* context, uint8_t repeat)
+    void hvloop_handle_cancel_c(PyObject* handle_obj)
+    int hvloop_handle_cancelled_c(PyObject* handle_obj)
+    int hvloop_handle_run_c(PyObject* handle_obj) except -1
+    PyObject* hvloop_call_soon_c(
+        PyObject* loop_obj,
+        hvloop_ready_t* r,
+        int closed,
+        int debug,
+        int threadsafe,
+        PyObject* const* args,
+        Py_ssize_t nargs,
+        PyObject* kwnames,
+        int* out_need_wakeup,
+    )
+    int hvloop_ready_drain(
+        hvloop_ready_t* r,
+        int* stopping,
+        PyObject* hio_objs,
+        PyObject* timer_handles,
+        Py_ssize_t burst_limit,
+        hvloop_timer_run_fn timer_run_cb,
+    ) except -1
