@@ -71,7 +71,7 @@ async def _poll_until(cond, timeout=10.0, interval=0.005):
     deadline = time.monotonic() + timeout
     while not cond():
         if time.monotonic() > deadline:
-            raise TimeoutError("condition not met within {}s".format(timeout))
+            raise TimeoutError(f"condition not met within {timeout}s")
         await asyncio.sleep(interval)
 
 
@@ -399,8 +399,10 @@ def test_abort(loop):
 
         # the server side observes the connection going away (clean EOF or
         # ECONNRESET depending on timing)
-        await _poll_until(lambda: len(server_protos) == 0 or
-                          server_protos[0].closed.done(), timeout=10)
+        await _poll_until(
+            lambda: len(server_protos) == 0 or server_protos[0].closed.done(),
+            timeout=10,
+        )
 
         server.close()
         await asyncio.wait_for(server.wait_closed(), 5)
@@ -433,11 +435,15 @@ def test_write_eof(loop, high_water):
         # Winsock can accept an entire large send into an empty send buffer.
         # Make separate writes without yielding to the reader until enough
         # bytes are queued to distinguish the two flow-control watermarks.
-        tr.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
+        tr.get_extra_info("socket").setsockopt(
+            socket.SOL_SOCKET, socket.SO_SNDBUF, 32768
+        )
         tr.set_write_buffer_limits(high=high_water)
         chunk = b"w" * 65536
-        for chunks_sent in range(1, 65):
+        chunks_sent = 0
+        for _ in range(64):
             tr.write(chunk)
+            chunks_sent += 1
             if tr.get_write_buffer_size() >= len(chunk):
                 break
         assert tr.get_write_buffer_size() >= len(chunk)
@@ -477,8 +483,7 @@ def test_create_connection_refused(loop):
 
         with pytest.raises(ConnectionRefusedError):
             await asyncio.wait_for(
-                loop.create_connection(lambda: Recorder(loop),
-                                       "127.0.0.1", port),
+                loop.create_connection(lambda: Recorder(loop), "127.0.0.1", port),
                 10,
             )
 
@@ -490,19 +495,20 @@ def test_create_connection_arg_validation(loop):
         # TLS-related validation (asyncio semantics; M4 -- TLS is supported,
         # the ssl-vs-server_hostname/timeout combinations must be checked).
         with pytest.raises(ValueError):
-            await loop.create_connection(lambda: Recorder(loop),
-                                         "127.0.0.1", 80,
-                                         server_hostname="x")  # no ssl
+            await loop.create_connection(
+                lambda: Recorder(loop), "127.0.0.1", 80, server_hostname="x"
+            )  # no ssl
         with pytest.raises(ValueError):
-            await loop.create_connection(lambda: Recorder(loop),
-                                         "127.0.0.1", 80,
-                                         ssl_handshake_timeout=1.0)  # no ssl
+            await loop.create_connection(
+                lambda: Recorder(loop), "127.0.0.1", 80, ssl_handshake_timeout=1.0
+            )  # no ssl
         with pytest.raises(ValueError):
             # ssl with sock= (no host) requires an explicit server_hostname.
             sock = socket.socket()
             try:
                 await loop.create_connection(
-                    lambda: Recorder(loop), sock=sock, ssl=True)
+                    lambda: Recorder(loop), sock=sock, ssl=True
+                )
             finally:
                 sock.close()
         with pytest.raises(ValueError):
@@ -511,7 +517,8 @@ def test_create_connection_arg_validation(loop):
             sock = socket.socket()
             try:
                 await loop.create_connection(
-                    lambda: Recorder(loop), "127.0.0.1", 80, sock=sock)
+                    lambda: Recorder(loop), "127.0.0.1", 80, sock=sock
+                )
             finally:
                 sock.close()
 
@@ -591,8 +598,7 @@ def test_create_server_start_serving_false(loop):
             protos.append(p)
             return p
 
-        server = await loop.create_server(
-            factory, "127.0.0.1", 0, start_serving=False)
+        server = await loop.create_server(factory, "127.0.0.1", 0, start_serving=False)
         assert not server.is_serving()
         port = server.sockets[0].getsockname()[1]
 
@@ -625,15 +631,15 @@ def test_create_server_validation(loop):
             # or None, never a bool.
             await loop.create_server(lambda: None, "127.0.0.1", 0, ssl=True)
         with pytest.raises(ValueError):
-            await loop.create_server(lambda: None, "127.0.0.1", 0,
-                                     ssl_handshake_timeout=1.0)  # no ssl
+            await loop.create_server(
+                lambda: None, "127.0.0.1", 0, ssl_handshake_timeout=1.0
+            )  # no ssl
         with pytest.raises(ValueError):
             await loop.create_server(lambda: None)
         with pytest.raises(ValueError):
             sock = socket.socket()
             try:
-                await loop.create_server(
-                    lambda: None, "127.0.0.1", 0, sock=sock)
+                await loop.create_server(lambda: None, "127.0.0.1", 0, sock=sock)
             finally:
                 sock.close()
 
@@ -650,7 +656,8 @@ def test_server_async_context_manager_and_serve_forever(loop):
             return p
 
         async with await loop.create_server(
-                factory, "127.0.0.1", 0, start_serving=False) as server:
+            factory, "127.0.0.1", 0, start_serving=False
+        ) as server:
             task = loop.create_task(server.serve_forever())
             await asyncio.sleep(0.05)
             assert server.is_serving()
@@ -738,8 +745,7 @@ def test_idle_server_does_not_burn_cpu(loop):
     import resource
 
     async def main():
-        server = await loop.create_server(
-            lambda: EchoRecorder(loop), "127.0.0.1", 0)
+        server = await loop.create_server(lambda: EchoRecorder(loop), "127.0.0.1", 0)
 
         u0 = resource.getrusage(resource.RUSAGE_SELF)
         cpu0 = u0.ru_utime + u0.ru_stime
@@ -752,7 +758,7 @@ def test_idle_server_does_not_burn_cpu(loop):
         return cpu1 - cpu0
 
     cpu_used = loop.run_until_complete(asyncio.wait_for(main(), 30))
-    assert cpu_used < 0.3, "idle server burned {:.3f}s CPU".format(cpu_used)
+    assert cpu_used < 0.3, f"idle server burned {cpu_used:.3f}s CPU"
 
 
 # ---------------------------------------------------------------------------
@@ -870,20 +876,20 @@ def test_multiple_concurrent_connections(loop):
         clients = []
         for i in range(10):
             cp = Recorder(loop)
-            tr, _ = await loop.create_connection(
-                lambda cp=cp: cp, "127.0.0.1", port)
+            tr, _ = await loop.create_connection(lambda cp=cp: cp, "127.0.0.1", port)
             clients.append((tr, cp, b"client-%d" % i))
 
-        for tr, cp, payload in clients:
+        for tr, _, payload in clients:
             tr.write(payload)
-        for tr, cp, payload in clients:
+        for _, cp, payload in clients:
             await _poll_until(
-                lambda cp=cp, payload=payload: len(cp.data) == len(payload))
+                lambda cp=cp, payload=payload: len(cp.data) == len(payload)
+            )
             assert bytes(cp.data) == payload
 
-        for tr, cp, _ in clients:
+        for tr, _, _ in clients:
             tr.close()
-        for tr, cp, _ in clients:
+        for _, cp, _ in clients:
             await asyncio.wait_for(cp.closed, 5)
 
         server.close()

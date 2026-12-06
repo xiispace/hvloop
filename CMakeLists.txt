@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 project(${SKBUILD_PROJECT_NAME} LANGUAGES C)
 
 # Find Python and Cython-cmake
-find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
+find_package(Python 3.12 COMPONENTS Interpreter Development.Module REQUIRED)
 
 # When invoked directly (not through scikit-build-core), the cython-cmake CMake
 # helpers (UseCython / FindCython) are not on the module path. Locate them via

@@ -235,8 +235,6 @@ def test_datagram_sendto_address_validation(loop):
 
 @pytest.fixture(params=["hvloop", "asyncio"])
 def socket_loop(request):
-    if request.param == "asyncio" and sys.version_info < (3, 11):
-        pytest.skip("stdlib socket datagram coroutines require Python 3.11+")
     factory = (
         hvloop.new_event_loop
         if request.param == "hvloop"

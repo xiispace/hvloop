@@ -141,8 +141,7 @@ def test_sock_connect_accept(loop):
 
         # And the pair actually works with sock_sendall/sock_recv.
         await loop.sock_sendall(csock, b"over-accept")
-        assert await asyncio.wait_for(
-            loop.sock_recv(conn, 100), 10) == b"over-accept"
+        assert await asyncio.wait_for(loop.sock_recv(conn, 100), 10) == b"over-accept"
 
     try:
         loop.run_until_complete(asyncio.wait_for(main(), 30))
@@ -163,8 +162,7 @@ def test_sock_connect_refused(loop):
 
     async def main():
         with pytest.raises(ConnectionRefusedError):
-            await asyncio.wait_for(
-                loop.sock_connect(csock, ("127.0.0.1", port)), 10)
+            await asyncio.wait_for(loop.sock_connect(csock, ("127.0.0.1", port)), 10)
 
     try:
         loop.run_until_complete(asyncio.wait_for(main(), 30))
@@ -200,7 +198,7 @@ def test_sock_connect_resolves_hostname(loop):
 # validation, asyncio-conformant
 # ---------------------------------------------------------------------------
 def test_sock_blocking_socket_rejected_in_debug(loop):
-    a, b = socket.socketpair()   # blocking
+    a, b = socket.socketpair()  # blocking
 
     async def main():
         with pytest.raises(ValueError):
@@ -260,8 +258,7 @@ def test_sock_recv_cancellation_releases_reader(loop):
 
         # The reader slot is free again: a plain add_reader works and fires.
         fired = loop.create_future()
-        loop.add_reader(b, lambda: not fired.done() and
-                        fired.set_result(None))
+        loop.add_reader(b, lambda: not fired.done() and fired.set_result(None))
         a.send(b"x")
         await asyncio.wait_for(fired, 10)
         assert loop.remove_reader(b) is True

@@ -64,8 +64,7 @@ class EchoClientProtocol(asyncio.Protocol):
 
     def connection_lost(self, exc):
         if not self.done.done():
-            self.done.set_exception(
-                exc or ConnectionError("connection lost early"))
+            self.done.set_exception(exc or ConnectionError("connection lost early"))
 
 
 # ---------------------------------------------------------------------------
@@ -97,7 +96,8 @@ def bench_loop_factory(name, factory, args):
         gc.collect()
         try:
             elapsed = loop.run_until_complete(
-                _run(loop, args.connections, args.size, args.rounds))
+                _run(loop, args.connections, args.size, args.rounds)
+            )
         finally:
             loop.close()
         best = elapsed if best is None else min(best, elapsed)
@@ -116,8 +116,9 @@ def main():
     p.add_argument("--connections", type=int, default=100)
     p.add_argument("--size", type=int, default=10240)
     p.add_argument("--rounds", type=int, default=50)
-    p.add_argument("--repeat", type=int, default=3,
-                   help="runs per loop; best-of is reported")
+    p.add_argument(
+        "--repeat", type=int, default=3, help="runs per loop; best-of is reported"
+    )
     args = p.parse_args()
 
     targets = []
@@ -128,20 +129,23 @@ def main():
     targets.append(("asyncio", asyncio_loop))
 
     import hvloop
+
     targets.append(("hvloop", hvloop.new_event_loop))
 
     try:
         import uvloop
+
         targets.append(("uvloop", uvloop.new_event_loop))
     except ImportError:
         print("uvloop not installed; skipping", file=sys.stderr)
 
-    print(f"TCP echo: {args.connections} conns x {args.rounds} rounds x "
-          f"{args.size}B (best of {args.repeat})")
+    print(
+        f"TCP echo: {args.connections} conns x {args.rounds} rounds x "
+        f"{args.size}B (best of {args.repeat})"
+    )
     print(f"python {sys.version.split()[0]} on {platform.platform()}\n")
 
-    results = [bench_loop_factory(name, factory, args)
-               for name, factory in targets]
+    results = [bench_loop_factory(name, factory, args) for name, factory in targets]
     base = next(r for r in results if r["name"] == "asyncio")
 
     hdr = f"{'loop':<10}{'time (s)':>10}{'roundtrips/s':>14}{'MiB/s':>10}{'vs asyncio':>12}"
@@ -149,8 +153,10 @@ def main():
     print("-" * len(hdr))
     for r in results:
         rel = base["time"] / r["time"]
-        print(f"{r['name']:<10}{r['time']:>10.3f}{r['rps']:>14,.0f}"
-              f"{r['mbps']:>10.1f}{rel:>11.2f}x")
+        print(
+            f"{r['name']:<10}{r['time']:>10.3f}{r['rps']:>14,.0f}"
+            f"{r['mbps']:>10.1f}{rel:>11.2f}x"
+        )
 
 
 if __name__ == "__main__":

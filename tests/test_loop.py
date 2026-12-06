@@ -10,10 +10,9 @@ These are synchronous tests that construct and drive an hvloop Loop directly.
 
 import asyncio
 import importlib.util
-import sys
 import threading
 import time
-from itertools import permutations, product
+from itertools import pairwise, permutations, product
 
 import pytest
 
@@ -194,7 +193,7 @@ def test_many_timers(loop):
 # ---------------------------------------------------------------------------
 def test_time_is_monotonic(loop):
     samples = [loop.time() for _ in range(1000)]
-    for a, b in zip(samples, samples[1:]):
+    for a, b in pairwise(samples):
         assert b >= a
 
 
@@ -439,16 +438,8 @@ def test_create_task_with_context(loop, value):
     async def read():
         return var.get()
 
-    coro = read()
-    if sys.version_info < (3, 11):
-        try:
-            with pytest.raises(TypeError):
-                loop.create_task(coro, context=ctx)
-        finally:
-            coro.close()
-    else:
-        task = loop.create_task(coro, context=ctx)
-        assert loop.run_until_complete(task) == value
+    task = loop.create_task(read(), context=ctx)
+    assert loop.run_until_complete(task) == value
     assert var.get() == "default"
 
 
@@ -776,7 +767,7 @@ def test_idle_loop_does_not_burn_cpu(loop):
     cpu_used = cpu1 - cpu0
     # Before the fix this was ~1.0s (100% of one core). A correctly-blocking
     # idle loop uses almost nothing; allow generous headroom for CI jitter.
-    assert cpu_used < 0.3, "idle loop burned {:.3f}s CPU".format(cpu_used)
+    assert cpu_used < 0.3, f"idle loop burned {cpu_used:.3f}s CPU"
 
 
 def test_threadsafe_wakeup_stays_effective_across_idle_periods(loop):
@@ -811,7 +802,7 @@ def test_threadsafe_wakeup_stays_effective_across_idle_periods(loop):
     assert done.is_set()
     assert len(latencies) == rounds, latencies
     for lat in latencies:
-        assert lat < 0.05, "wakeup latency regressed: {!r}".format(latencies)
+        assert lat < 0.05, f"wakeup latency regressed: {latencies!r}"
 
 
 def test_run_after_keyboardinterrupt_rearms_running_status(loop, capfd):
@@ -860,8 +851,8 @@ def test_ready_chain_services_new_timer_before_next_batch(loop):
 
     def arm():
         timer = loop.call_later(0.001, seen.append, "timer")
-        # The native timer and loop.time() can have different resolutions
-        # (notably on Windows 3.10). Let both reach the deadline in this batch.
+        # The native timer and loop.time() can have different resolutions.
+        # Let both reach the deadline in this batch.
         while True:
             time.sleep(0.002)
             if loop.time() >= timer.when():

@@ -30,9 +30,7 @@ import subprocess
 import sys
 import time
 
-REQUEST = (b"GET / HTTP/1.1\r\n"
-           b"Host: 127.0.0.1\r\n"
-           b"Connection: keep-alive\r\n\r\n")
+REQUEST = b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
 
 
 # ---------------------------------------------------------------------------
@@ -41,23 +39,25 @@ REQUEST = (b"GET / HTTP/1.1\r\n"
 async def app(scope, receive, send):
     if scope["type"] != "http":
         return
-    await send({
-        "type": "http.response.start",
-        "status": 200,
-        "headers": [(b"content-type", b"text/plain"),
-                    (b"content-length", b"13")],
-    })
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [(b"content-type", b"text/plain"), (b"content-length", b"13")],
+        }
+    )
     await send({"type": "http.response.body", "body": b"Hello, world!"})
 
 
 def serve(loop_spec: str, port: int):
     import uvicorn
+
     uvicorn.run(
         "bench_http:app",
         host="127.0.0.1",
         port=port,
-        loop=loop_spec,          # "asyncio" | "uvloop" | "hvloop:new_event_loop"
-        http="h11",              # same HTTP impl for every loop under test
+        loop=loop_spec,  # "asyncio" | "uvloop" | "hvloop:new_event_loop"
+        http="h11",  # same HTTP impl for every loop under test
         lifespan="off",
         log_level="error",
         access_log=False,
@@ -91,8 +91,7 @@ async def _worker(port: int, stop_at: float, counter: list):
 async def _load(port: int, concurrency: int, duration: float) -> int:
     counter = [0]
     stop_at = time.perf_counter() + duration
-    await asyncio.gather(
-        *(_worker(port, stop_at, counter) for _ in range(concurrency)))
+    await asyncio.gather(*(_worker(port, stop_at, counter) for _ in range(concurrency)))
     return counter[0]
 
 
@@ -118,8 +117,7 @@ def _wait_listening(port: int, proc, timeout=15.0):
 def bench_target(name: str, loop_spec: str, args) -> dict:
     port = _free_port()
     proc = subprocess.Popen(
-        [sys.executable, __file__, "--serve", "--loop", loop_spec,
-         "--port", str(port)],
+        [sys.executable, __file__, "--serve", "--loop", loop_spec, "--port", str(port)],
         cwd=str(__import__("pathlib").Path(__file__).parent),
     )
     try:
@@ -146,8 +144,12 @@ def main():
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--concurrency", type=int, default=50)
     p.add_argument("--duration", type=float, default=5.0)
-    p.add_argument("--repeat", type=int, default=1,
-                   help="fresh servers per loop; reports median RPS")
+    p.add_argument(
+        "--repeat",
+        type=int,
+        default=1,
+        help="fresh servers per loop; reports median RPS",
+    )
     args = p.parse_args()
     if min(args.repeat, args.concurrency, args.duration) <= 0:
         p.error("repeat, concurrency and duration must be positive")
@@ -159,12 +161,15 @@ def main():
     targets = [("asyncio", "asyncio"), ("hvloop", "hvloop:new_event_loop")]
     try:
         import uvloop  # noqa: F401
+
         targets.append(("uvloop", "uvloop"))
     except ImportError:
         print("uvloop not installed; skipping", file=sys.stderr)
 
-    print(f"uvicorn hello-world (h11): {args.concurrency} keep-alive conns, "
-          f"{args.duration:g}s measured window, median of {args.repeat}")
+    print(
+        f"uvicorn hello-world (h11): {args.concurrency} keep-alive conns, "
+        f"{args.duration:g}s measured window, median of {args.repeat}"
+    )
     print(f"python {sys.version.split()[0]} on {platform.platform()}\n")
 
     samples = {name: [] for name, _ in targets}
@@ -173,16 +178,17 @@ def main():
         offset = i % len(targets)
         for name, spec in targets[offset:] + targets[:offset]:
             samples[name].append(bench_target(name, spec, args)["rps"])
-    results = [{"name": name, "rps": statistics.median(rates)}
-               for name, rates in samples.items()]
+    results = [
+        {"name": name, "rps": statistics.median(rates)}
+        for name, rates in samples.items()
+    ]
     base = next(r for r in results if r["name"] == "asyncio")
 
     hdr = f"{'loop':<10}{'RPS':>12}{'vs asyncio':>12}"
     print(hdr)
     print("-" * len(hdr))
     for r in results:
-        print(f"{r['name']:<10}{r['rps']:>12,.0f}"
-              f"{r['rps'] / base['rps']:>11.2f}x")
+        print(f"{r['name']:<10}{r['rps']:>12,.0f}{r['rps'] / base['rps']:>11.2f}x")
 
 
 if __name__ == "__main__":
